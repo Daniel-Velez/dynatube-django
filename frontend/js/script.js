@@ -95,14 +95,29 @@ class DynatubeApp {
 
     // Admin
     document.getElementById('btnAdminCleanup')?.addEventListener('click', () => this.adminForceCleanup());
+    document.getElementById('btnAdminCleanupFailedTop')?.addEventListener('click', () => this.adminCleanupFailed());
+    document.getElementById('btnAdminCleanupFailedQueue')?.addEventListener('click', () => this.adminCleanupFailed());
+    document.getElementById('btnDangerCleanupFailed')?.addEventListener('click', () => this.adminCleanupFailed());
     document.getElementById('btnRefreshAdminStats')?.addEventListener('click', () => this.loadAdminStats());
+    document.getElementById('btnRefreshStorage')?.addEventListener('click', () => this.loadAdminStorage());
+    document.getElementById('btnQuickToggleQueue')?.addEventListener('click', () => this.adminBulkAction('toggle_pause_queue'));
+    document.getElementById('btnAdminBulkRetry')?.addEventListener('click', () => this.adminBulkAction('retry_failed'));
+    document.getElementById('btnAdminBulkCancel')?.addEventListener('click', () => {
+      if (confirm('¿Cancelar todas las tareas activas en el servidor?')) this.adminBulkAction('cancel_active');
+    });
     document.getElementById('adminSettingsForm').addEventListener('submit', event => this.saveAdminSettings(event));
+    document.getElementById('adminCreateUserForm')?.addEventListener('submit', event => this.createAdminUser(event));
     document.getElementById('adminJobFilter').addEventListener('change', () => this.loadAdminJobs().catch(error => this.showToast(error.message, 'error')));
     document.getElementById('adminJobOwner').addEventListener('change', () => this.loadAdminJobs().catch(error => this.showToast(error.message, 'error')));
+    document.getElementById('adminJobSearch')?.addEventListener('input', () => this.loadAdminJobs().catch(() => {}));
+    document.getElementById('adminUserSearch')?.addEventListener('input', e => this.filterAdminUsersTable(e.target.value));
+    document.querySelectorAll('.admin-tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => this.switchAdminTab(btn.dataset.adminTab));
+    });
     document.getElementById('btnAdminDiagnostics').addEventListener('click', () => this.runAdminDiagnostics());
     document.getElementById('btnAdminFailures').addEventListener('click', () => {
       const filter = document.getElementById('adminJobFilter');
-      filter.value = 'error';
+      filter.value = filter.value === 'error' ? '' : 'error';
       filter.dispatchEvent(new Event('change'));
     });
     document.getElementById('btnAdminCache').addEventListener('click', async () => {
@@ -264,7 +279,11 @@ class DynatubeApp {
     clearInterval(this.adminRefresh);
     if (page === 'admin') {
       this.loadAdminStats();
-      this.adminRefresh = setInterval(() => this.loadAdminJobs().catch(() => { }), 5000);
+      this.adminRefresh = setInterval(() => {
+        if (document.getElementById('adminLiveToggle')?.checked) {
+          this.refreshAdminLiveTick().catch(() => {});
+        }
+      }, 3000);
     }
   }
 
@@ -817,6 +836,29 @@ class DynatubeApp {
     } catch (error) { this.showToast(error.message, 'error'); }
   }
 
+  switchAdminTab(tab) {
+    document.querySelectorAll('.admin-tab-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.adminTab === tab);
+    });
+    document.querySelectorAll('#admin-page [data-admin-pane]').forEach(pane => {
+      pane.style.display = (tab === 'all' || pane.dataset.adminPane === tab) ? '' : 'none';
+    });
+  }
+
+  async refreshAdminLiveTick() {
+    if (this.currentPage !== 'admin') return;
+    try {
+      const [statsRes] = await Promise.all([
+        authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/stats`),
+        this.loadAdminJobs(),
+      ]);
+      if (statsRes.ok) {
+        const data = await statsRes.json();
+        this.renderAdminStats(data);
+      }
+    } catch {}
+  }
+
   async loadAdminStats() {
     const user = authManager.getCurrentUser();
     if (!user?.is_admin) { this.showToast('Acceso denegado', 'error'); this.switchPage('search'); return; }
@@ -826,9 +868,10 @@ class DynatubeApp {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
       this.renderAdminStats(data);
+      this.renderAdminCharts(data);
       await Promise.all([
         this.loadAdminUsers(), this.loadAdminDownloads(), this.loadAdminSessions(),
-        this.loadAdminSettings(), this.loadAdminJobs(), this.loadAdminAudit()
+        this.loadAdminSettings(), this.loadAdminJobs(), this.loadAdminStorage(), this.loadAdminAudit()
       ]);
     } catch (err) {
       this.showToast(`Error: ${err.message}`, 'error');
@@ -848,7 +891,12 @@ class DynatubeApp {
     try {
       const { checks } = await this.adminRequest('diagnostics', { method: 'POST' });
       this.renderAdminTable('adminDiagnosticsTable', ['Servicio', 'Resultado', 'Tiempo', 'Detalle'],
-        checks.map(check => [check.name, check.ok ? 'Disponible' : 'Falló', `${check.duration_ms} ms`, check.detail]));
+        checks.map(check => {
+          const badge = document.createElement('span');
+          badge.className = `badge ${check.ok ? 'badge-active' : 'badge-inactive'}`;
+          badge.textContent = check.ok ? '✔ Disponible' : '✖ Falló';
+          return [check.name, badge, `${check.duration_ms} ms`, check.detail];
+        }));
       status.textContent = `${checks.filter(check => check.ok).length} de ${checks.length} comprobaciones correctas.`;
     } catch (error) {
       status.textContent = error.message;
@@ -861,8 +909,10 @@ class DynatubeApp {
     const settings = await this.adminRequest('settings');
     const fields = document.getElementById('adminSettingsForm').elements;
     for (const [name, value] of Object.entries(settings)) {
-      if (typeof value === 'boolean') fields.namedItem(name).checked = value;
-      else fields.namedItem(name).value = value;
+      const item = fields.namedItem(name);
+      if (!item) continue;
+      if (typeof value === 'boolean') item.checked = value;
+      else item.value = value;
     }
   }
 
@@ -884,14 +934,15 @@ class DynatubeApp {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
       });
       this.showToast('Configuración guardada', 'success');
-      await this.loadAdminAudit();
+      await Promise.all([this.loadAdminAudit(), this.refreshAdminLiveTick()]);
     } catch (error) { this.showToast(error.message, 'error'); }
   }
 
   renderAdminTable(id, columns, rows) {
     const container = document.getElementById(id);
+    if (!container) return;
     container.replaceChildren();
-    if (!rows.length) { container.textContent = 'No hay registros.'; return; }
+    if (!rows.length) { container.textContent = 'No hay registros para mostrar.'; return; }
     const table = document.createElement('table');
     table.className = 'admin-table';
     const head = table.createTHead().insertRow();
@@ -916,20 +967,50 @@ class DynatubeApp {
   async loadAdminJobs() {
     const filter = document.getElementById('adminJobFilter');
     const origin = document.getElementById('adminJobOwner');
+    const searchEl = document.getElementById('adminJobSearch');
+    if (!filter || !origin) return;
     const status = filter.value;
     const owner = origin.value;
-    const result = await this.adminRequest(`jobs?${new URLSearchParams({ status, owner })}`);
+    const q = searchEl ? searchEl.value.trim() : '';
+    const result = await this.adminRequest(`jobs?${new URLSearchParams({ status, owner, q })}`);
     if (filter.value !== status || origin.value !== owner) return;
     const labels = Object.fromEntries([...filter.options].map(option => [option.value, option.textContent]));
-    document.getElementById('adminJobCounts').textContent = Object.entries(result.counts)
-      .map(([key, value]) => `${labels[key] || key} · ${value}`).join('  |  ');
+
+    // Render clickable status pills
+    const countsContainer = document.getElementById('adminJobCounts');
+    if (countsContainer) {
+      countsContainer.replaceChildren();
+      const totalAll = Object.values(result.counts).reduce((a, b) => a + b, 0);
+      const makePill = (key, label, count) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `status-pill-btn ${filter.value === key ? 'active' : ''}`;
+        btn.textContent = `${label} · ${count}`;
+        btn.addEventListener('click', () => {
+          filter.value = key;
+          filter.dispatchEvent(new Event('change'));
+        });
+        return btn;
+      };
+      countsContainer.append(makePill('', 'Todas', totalAll));
+      for (const [key, value] of Object.entries(result.counts)) {
+        countsContainer.append(makePill(key, labels[key] || key, value));
+      }
+    }
+
     const allowed = {
-      pending: ['pause', 'cancel'], downloading: ['pause', 'cancel'], pausing: ['cancel'],
-      paused: ['resume', 'cancel'], error: ['retry'], cancelled: ['retry'], expired: ['retry']
+      pending: ['pause', 'cancel', 'delete'],
+      downloading: ['pause', 'cancel'],
+      pausing: ['cancel'],
+      paused: ['resume', 'cancel', 'delete'],
+      completed: ['delete'],
+      error: ['retry', 'delete'],
+      cancelled: ['retry', 'delete'],
+      expired: ['retry', 'delete']
     };
     const captions = {
-      pause: 'Pausar', cancel: 'Cancelar', resume: 'Reanudar', retry: 'Reintentar',
-      prioritize: 'Dar prioridad', normal_priority: 'Quitar prioridad'
+      pause: '⏸ Pausar', cancel: '✖ Cancelar', resume: '▶ Reanudar', retry: '🔄 Reintentar',
+      prioritize: '⚡ Prioridad', normal_priority: 'Normal', delete: '🗑️ Borrar'
     };
     const rows = result.jobs.map(job => {
       const controls = document.createElement('div');
@@ -938,34 +1019,142 @@ class DynatubeApp {
       if (job.status === 'pending') actions.unshift(job.priority_at ? 'normal_priority' : 'prioritize');
       for (const action of actions) {
         const button = document.createElement('button');
-        button.className = 'btn-refresh';
+        button.className = action === 'delete' ? 'btn-table btn-table-delete' : 'btn-table';
         button.textContent = captions[action];
         button.addEventListener('click', async () => {
           if (action === 'cancel' && !confirm('¿Cancelar esta tarea?')) return;
+          if (action === 'delete' && !confirm('¿Eliminar esta tarea y borrar sus archivos del disco?')) return;
           button.disabled = true;
           try {
             await this.adminRequest(`jobs/${job.id}/${action}`, { method: 'POST' });
-            await Promise.all([this.loadAdminJobs(), this.loadAdminAudit()]);
+            await Promise.all([this.loadAdminJobs(), this.loadAdminStorage(), this.loadAdminAudit()]);
           } catch (error) { this.showToast(error.message, 'error'); }
           finally { button.disabled = false; }
         });
         controls.append(button);
       }
-      const statusLabel = labels[job.status] + (job.status === 'pending' && job.priority_at ? ' · Prioritaria' : '');
-      return [job.titulo, job.username || 'Invitado', statusLabel, `${job.progress}%`,
-      job.attempts, job.error, controls];
+      const statusBadge = document.createElement('span');
+      statusBadge.className = `badge ${job.status === 'completed' ? 'badge-active' : job.status === 'error' ? 'badge-inactive' : job.status === 'downloading' ? 'badge-admin' : ''}`;
+      statusBadge.textContent = (labels[job.status] || job.status) + (job.status === 'pending' && job.priority_at ? ' ⚡' : '');
+
+      const progWrap = document.createElement('div');
+      progWrap.innerHTML = `<div class="admin-mini-progress"><span style="width:${job.progress || 0}%"></span></div><strong>${job.progress || 0}%</strong> <span style="color:var(--text-secondary);font-size:11px">(${job.disk_mb || 0} MB)</span>`;
+
+      const errNode = document.createElement('span');
+      errNode.style.color = job.error ? 'var(--accent-red)' : 'var(--text-muted)';
+      errNode.style.fontSize = '12px';
+      errNode.textContent = job.error || '—';
+
+      return [job.titulo, job.username || 'Invitado', statusBadge, progWrap, job.attempts, errNode, controls];
     });
-    this.renderAdminTable('adminJobsTable', ['Tarea', 'Usuario', 'Estado', 'Progreso', 'Intentos', 'Error', 'Acciones'], rows);
+    this.renderAdminTable('adminJobsTable', ['Tarea', 'Usuario', 'Estado', 'Progreso / Disco', 'Intentos', 'Detalle de Error', 'Acciones'], rows);
+  }
+
+  async loadAdminStorage() {
+    const container = document.getElementById('adminStorageTable');
+    if (!container) return;
+    try {
+      const { items } = await this.adminRequest('storage');
+      const statusNames = {
+        completed: 'Completada', downloading: 'Descargando', pending: 'En espera',
+        paused: 'Pausada', error: 'Con error', cancelled: 'Cancelada',
+        expired: 'Vencida', orphan: 'Huérfana (Sin tarea)'
+      };
+      const rows = items.map(item => {
+        const badge = document.createElement('span');
+        const isBad = ['error', 'cancelled', 'expired', 'orphan'].includes(item.job_status) || item.has_incomplete;
+        badge.className = `badge ${item.job_status === 'completed' ? 'badge-active' : isBad ? 'badge-inactive' : 'badge-warn'}`;
+        badge.textContent = (statusNames[item.job_status] || item.job_status) + (item.has_incomplete ? ' · .part incompleto' : '');
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn-table btn-table-delete';
+        delBtn.textContent = '🗑️ Eliminar carpeta';
+        delBtn.addEventListener('click', () => this.deleteStorageFolder(item.folder, item.title));
+
+        const folderCode = document.createElement('code');
+        folderCode.style.fontSize = '11px';
+        folderCode.textContent = item.folder.slice(0, 12) + '…';
+        folderCode.title = item.folder;
+
+        return [
+          item.title,
+          folderCode,
+          item.username,
+          badge,
+          `${item.size_mb} MB (${item.files_count} arch.)`,
+          new Date(item.updated_at).toLocaleString(),
+          delBtn
+        ];
+      });
+      this.renderAdminTable('adminStorageTable', ['Video / Carpeta', 'ID', 'Usuario', 'Estado en Disco', 'Tamaño', 'Modificado', 'Acción'], rows);
+    } catch (err) {
+      container.textContent = `No se pudo leer el almacenamiento: ${err.message}`;
+    }
+  }
+
+  async deleteStorageFolder(folderName, title) {
+    if (!confirm(`¿Eliminar físicamente la carpeta de "${title}" del disco?`)) return;
+    try {
+      const res = await this.adminRequest(`storage/${folderName}`, { method: 'DELETE' });
+      this.showToast(res.message || 'Carpeta eliminada', 'success');
+      await Promise.all([this.loadAdminStorage(), this.loadAdminJobs(), this.refreshAdminLiveTick(), this.loadAdminAudit()]);
+    } catch (error) {
+      this.showToast(error.message, 'error');
+    }
+  }
+
+  async adminCleanupFailed() {
+    if (!confirm('¿Borrar todos los archivos que no se descargaron por error, descargas incompletas (.part) y limpiar tareas fallidas de la cola?')) return;
+    try {
+      const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/cleanup-failed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delete_records: true })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error limpiando archivos fallidos');
+      this.showToast(`🧹 ${data.message}`, 'success');
+      await this.loadAdminStats();
+    } catch (err) {
+      this.showToast(`Error: ${err.message}`, 'error');
+    }
+  }
+
+  async adminBulkAction(action) {
+    try {
+      const data = await this.adminRequest('jobs-bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action })
+      });
+      this.showToast(data.message || 'Acción ejecutada', 'success');
+      await Promise.all([this.loadAdminStats(), this.loadAdminJobs(), this.loadAdminAudit()]);
+    } catch (error) {
+      this.showToast(error.message, 'error');
+    }
   }
 
   async loadAdminAudit() {
     const events = await this.adminRequest('audit');
     const labels = {
-      settings_update: 'Configuración guardada', cache_clear: 'Caché vaciada',
-      cleanup: 'Archivos eliminados', session_revoke: 'Sesión revocada',
-      user_update: 'Usuario actualizado', user_delete: 'Usuario eliminado',
-      task_pause: 'Tarea pausada', task_cancel: 'Tarea cancelada',
-      task_resume: 'Tarea reanudada', task_retry: 'Tarea reintentada'
+      settings_update: '⚙️ Configuración guardada',
+      cache_clear: '🧹 Caché vaciada',
+      cleanup: '🗑️ Archivos finalizados limpiados',
+      cleanup_failed: '🧹 Limpieza de descargas con error',
+      storage_delete: '💾 Carpeta de disco eliminada',
+      bulk_retry: '🔄 Reintento masivo',
+      bulk_cancel: '⛔ Cancelación masiva',
+      session_revoke: '🔐 Sesión revocada',
+      user_create: '➕ Usuario creado',
+      user_update: '👤 Usuario actualizado',
+      user_delete: '🗑️ Usuario eliminado',
+      task_pause: '⏸ Tarea pausada',
+      task_cancel: '✖ Tarea cancelada',
+      task_resume: '▶ Tarea reanudada',
+      task_retry: '🔄 Tarea reintentada',
+      task_delete: '🗑️ Tarea eliminada',
+      task_prioritize: '⚡ Prioridad asignada',
+      task_normal_priority: 'Prioridad normal'
     };
     this.renderAdminTable('adminAuditTable', ['Fecha', 'Administrador', 'Acción', 'Detalle'],
       events.map(event => [new Date(event.created_at).toLocaleString(), event.username,
@@ -975,35 +1164,113 @@ class DynatubeApp {
   renderAdminStats(data) {
     const el = document.getElementById('adminStatsContent');
     if (!el) return;
+
+    // Update top queue state badge & button
+    const qBadge = document.getElementById('adminQueueStateBadge');
+    const qBtn = document.getElementById('btnQuickToggleQueue');
+    if (qBadge) {
+      qBadge.className = `badge ${data.system.queue_paused ? 'badge-warn' : 'badge-active'}`;
+      qBadge.textContent = data.system.queue_paused ? '⏸ Cola Pausada' : '🟢 Cola Activa';
+    }
+    if (qBtn) {
+      qBtn.textContent = data.system.queue_paused ? '▶ Reanudar Cola' : '⏸ Pausar Cola';
+    }
+
+    // Update top cleanup badge
+    const failedCount = (data.system.failed_Jobs_total || 0) + (data.system.orphan_folders_count || 0);
+    const failedBadge = document.getElementById('failedCleanupBadge');
+    if (failedBadge) {
+      failedBadge.hidden = failedCount === 0 && (data.system.failed_storage_mb || 0) === 0;
+      failedBadge.textContent = `${failedCount} (${(data.system.failed_storage_mb || 0).toFixed(1)} MB)`;
+    }
+
+    const diskPct = Math.min(100, data.system.disk_percent || 0);
+    const totalDls = data.downloads.total || 1;
+    const audioPct = Math.round(((data.downloads.audio || 0) / totalDls) * 100);
+
     el.innerHTML = `
       <div class="admin-stat-card">
-        <div class="stat-value">${data.users.total}</div>
-        <div class="stat-label">Usuarios</div>
-        <div class="stat-sublabel">${data.users.active} activos</div>
+        <div class="stat-value">${data.users.total} <span class="badge badge-admin">${data.users.admins || 1} Admin</span></div>
+        <div class="stat-label">👥 Usuarios Registrados</div>
+        <div class="stat-sublabel">${data.users.active} cuentas activas en el sistema</div>
       </div>
       <div class="admin-stat-card">
-        <div class="stat-value">${data.downloads.total}</div>
-        <div class="stat-label">Descargas</div>
-        <div class="stat-sublabel">${data.downloads.today} hoy</div>
+        <div class="stat-value">${data.downloads.total} <span class="badge badge-active">+${data.downloads.today} hoy</span></div>
+        <div class="stat-label">⬇️ Descargas Completadas</div>
+        <div class="stat-progress-track"><div class="stat-progress-fill" style="width:${audioPct}%"></div></div>
+        <div class="stat-sublabel">🎵 ${data.downloads.audio || 0} Audios MP3 · 🎬 ${data.downloads.video || 0} Videos MP4</div>
       </div>
       <div class="admin-stat-card">
-        <div class="stat-value">${data.system.disk_usage_mb.toFixed(1)} MB</div>
-        <div class="stat-label">Archivos de DynaTube</div>
-        <div class="stat-sublabel">${data.system.downloads_mb.toFixed(1)} MB en descargas · ${data.system.temporary_mb.toFixed(1)} MB en conversión</div>
-        <div class="stat-sublabel">${(data.system.free_mb / 1024).toFixed(1)} GB libres en el disco de descargas</div>
+        <div class="stat-value">${data.system.disk_usage_mb.toFixed(1)} MB <span class="badge ${diskPct > 85 ? 'badge-inactive' : 'badge-active'}">${diskPct}% disco</span></div>
+        <div class="stat-label">💾 Almacenamiento DynaTube</div>
+        <div class="stat-progress-track"><div class="stat-progress-fill ${diskPct > 85 ? 'warn' : ''}" style="width:${diskPct}%"></div></div>
+        <div class="stat-sublabel">${data.system.downloads_mb.toFixed(1)} MB descargas · ${(data.system.free_mb / 1024).toFixed(1)} GB libres en servidor</div>
       </div>
       <div class="admin-stat-card">
         <div class="stat-value">${data.system.active_tasks}</div>
-        <div class="stat-label">Tareas Activas</div>
+        <div class="stat-label">⚡ Tareas Activas Ahora</div>
+        <div class="stat-sublabel">${data.activity.completed || 0} completadas en las últimas 24 h</div>
       </div>
-      <div class="admin-stat-card">
-        <div class="stat-value">${data.activity.failures}</div>
-        <div class="stat-label">Descargas con error en 24 h</div>
+      <div class="admin-stat-card" style="border-color:${failedCount > 0 || data.system.failed_storage_mb > 0 ? 'rgba(245, 158, 11, 0.5)' : 'var(--border-color)'}">
+        <div class="stat-value" style="color:${failedCount > 0 ? '#fbbf24' : 'var(--accent-cyan)'}">
+          ${(data.system.failed_storage_mb || 0).toFixed(1)} MB
+          <span class="badge ${failedCount > 0 ? 'badge-warn' : 'badge-active'}">${failedCount} pendientes</span>
+        </div>
+        <div class="stat-label">🧹 Archivos con Error / Incompletos</div>
+        <div class="stat-sublabel">${data.activity.failures} fallos en 24h · ${data.system.orphan_folders_count || 0} carpetas huérfanas</div>
+        ${(failedCount > 0 || data.system.failed_storage_mb > 0) ? `<button type="button" class="btn-cleanup-failed" style="margin-top:8px;width:100%;justify-content:center" onclick="app.adminCleanupFailed()">🧹 Borrar archivos fallidos ahora</button>` : ''}
       </div>
       <div class="admin-stat-card">
         <div class="stat-value">${data.activity.guests + data.activity.accounts}</div>
-        <div class="stat-label">Tareas creadas en 24 h</div>
-        <div class="stat-sublabel">${data.activity.guests} de invitados · ${data.activity.accounts} de cuentas</div>
+        <div class="stat-label">📈 Tráfico de Cola (24 h)</div>
+        <div class="stat-sublabel">👤 ${data.activity.guests} de invitados · 🔐 ${data.activity.accounts} de cuentas</div>
+      </div>
+    `;
+  }
+
+  renderAdminCharts(data) {
+    const container = document.getElementById('adminChartsContent');
+    if (!container) return;
+    const days = data.downloads_by_day || [];
+    const maxCount = Math.max(1, ...days.map(d => d.count));
+    const topUsers = data.top_users || [];
+    const maxUserDl = Math.max(1, ...topUsers.map(u => u.download_count));
+    const medals = ['🥇', '🥈', '🥉', '4️⃣', '5️⃣'];
+
+    container.innerHTML = `
+      <div class="admin-chart-card">
+        <div class="admin-section-title">📊 Rendimiento de Descargas (Últimos 7 días)</div>
+        <div class="bar-chart-wrap">
+          ${days.map(d => {
+            const heightPct = Math.max(6, Math.round((d.count / maxCount) * 100));
+            return `
+              <div class="bar-col" title="${d.date}: ${d.count} descargas">
+                <span class="bar-val">${d.count}</span>
+                <div class="bar-fill" style="height:${heightPct}%"></div>
+                <span class="bar-lbl">${d.day}</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+      <div class="admin-chart-card">
+        <div class="admin-section-title">🏆 Top Usuarios con Más Descargas</div>
+        <div style="margin-top:10px">
+          ${topUsers.length ? topUsers.map((u, idx) => {
+            const pct = Math.round((u.download_count / maxUserDl) * 100);
+            return `
+              <div class="top-user-row">
+                <div style="min-width:0;flex:1">
+                  <div style="display:flex;justify-content:space-between;margin-bottom:4px">
+                    <strong>${medals[idx] || '👤'} ${this.escapeHtml(u.username)}</strong>
+                    <span class="badge badge-active">${u.download_count} descargas</span>
+                  </div>
+                  <div class="stat-progress-track" style="margin:0"><div class="stat-progress-fill" style="width:${pct}%"></div></div>
+                </div>
+              </div>
+            `;
+          }).join('') : '<p class="stat-sublabel">Aún no hay actividad registrada.</p>'}
+        </div>
       </div>
     `;
   }
@@ -1013,35 +1280,95 @@ class DynatubeApp {
     if (!el) return;
     try {
       const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/users`);
-      const users = await res.json();
-      el.innerHTML = `
-        <div class="admin-section-title">👥 Usuarios del Sistema</div>
-        <div class="admin-table-wrap">
-          <table>
-            <thead>
-              <tr><th>ID</th><th>Usuario</th><th>Email</th><th>Descargas</th><th>Estado</th><th>Rol</th><th>Acciones</th></tr>
-            </thead>
-            <tbody>
-              ${users.map(u => `
-                <tr>
-                  <td><code style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">#${u.id}</code></td>
-                  <td><strong>${this.escapeHtml(u.username)}</strong></td>
-                  <td style="color:var(--text-secondary)">${this.escapeHtml(u.email)}</td>
-                  <td style="text-align:center">${u.download_count}</td>
-                  <td><span class="badge ${u.is_active ? 'badge-active' : 'badge-inactive'}">${u.is_active ? 'Activo' : 'Inactivo'}</span></td>
-                  <td>${u.is_admin ? '<span class="badge badge-admin">Admin</span>' : '<span style="color:var(--text-muted)">—</span>'}</td>
-                  <td>
-                    <button class="btn-table ${u.is_active ? 'btn-table-deactivate' : 'btn-table-activate'}" onclick="app.toggleUserActive(${u.id},${!u.is_active})">${u.is_active ? 'Desactivar' : 'Activar'}</button>
-                    <button class="btn-table btn-table-admin" onclick="app.toggleUserAdmin(${u.id},${!u.is_admin})">${u.is_admin ? 'Quitar Admin' : 'Hacer Admin'}</button>
-                    ${u.id !== authManager.getCurrentUser()?.id ? `<button class="btn-table btn-table-delete" onclick="app.deleteUser(${u.id})">🗑</button>` : ''}
-                  </td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
-      `;
+      this.allAdminUsers = await res.json();
+      this.renderAdminUsersList(this.allAdminUsers);
     } catch { }
+  }
+
+  filterAdminUsersTable(query) {
+    if (!this.allAdminUsers) return;
+    const q = (query || '').toLowerCase().trim();
+    const filtered = !q ? this.allAdminUsers : this.allAdminUsers.filter(u =>
+      u.username.toLowerCase().includes(q) || (u.email || '').toLowerCase().includes(q)
+    );
+    this.renderAdminUsersList(filtered);
+  }
+
+  renderAdminUsersList(users) {
+    const el = document.getElementById('adminUsersTable');
+    if (!el) return;
+    el.innerHTML = `
+      <table>
+        <thead>
+          <tr><th>ID</th><th>Usuario</th><th>Email</th><th>Descargas</th><th>Último Acceso</th><th>Estado</th><th>Rol</th><th>Acciones</th></tr>
+        </thead>
+        <tbody>
+          ${users.map(u => `
+            <tr>
+              <td><code style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">#${u.id}</code></td>
+              <td><strong>${this.escapeHtml(u.username)}</strong></td>
+              <td style="color:var(--text-secondary)">${this.escapeHtml(u.email)}</td>
+              <td style="text-align:center"><span class="badge">${u.download_count}</span></td>
+              <td style="font-size:11.5px;color:var(--text-secondary)">${u.last_login ? new Date(u.last_login).toLocaleString() : 'Nunca'}</td>
+              <td><span class="badge ${u.is_active ? 'badge-active' : 'badge-inactive'}">${u.is_active ? 'Activo' : 'Inactivo'}</span></td>
+              <td>${u.is_admin ? '<span class="badge badge-admin">Admin</span>' : '<span style="color:var(--text-muted)">Usuario</span>'}</td>
+              <td>
+                <div class="table-controls">
+                  <button class="btn-table ${u.is_active ? 'btn-table-deactivate' : 'btn-table-activate'}" onclick="app.toggleUserActive(${u.id},${!u.is_active})">${u.is_active ? 'Desactivar' : 'Activar'}</button>
+                  <button class="btn-table btn-table-admin" onclick="app.toggleUserAdmin(${u.id},${!u.is_admin})">${u.is_admin ? 'Quitar Admin' : 'Hacer Admin'}</button>
+                  <button class="btn-table" onclick="app.resetUserPassword(${u.id}, '${this.escapeHtml(u.username)}')">🔑 Clave</button>
+                  ${u.id !== authManager.getCurrentUser()?.id ? `<button class="btn-table btn-table-delete" onclick="app.deleteUser(${u.id})">🗑️</button>` : ''}
+                </div>
+              </td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    `;
+  }
+
+  async createAdminUser(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const fields = form.elements;
+    const body = {
+      username: fields.username.value.trim(),
+      email: fields.email.value.trim(),
+      password: fields.password.value,
+      is_admin: fields.is_admin.checked
+    };
+    try {
+      await this.adminRequest('users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      this.showToast(`Usuario "${body.username}" creado exitosamente`, 'success');
+      form.reset();
+      await Promise.all([this.loadAdminUsers(), this.loadAdminAudit(), this.refreshAdminLiveTick()]);
+    } catch (error) {
+      this.showToast(error.message, 'error');
+    }
+  }
+
+  async resetUserPassword(userId, username) {
+    const newPassword = prompt(`Ingresa la nueva contraseña para "${username}" (mínimo 6 caracteres):`);
+    if (!newPassword) return;
+    if (newPassword.length < 6) {
+      this.showToast('La contraseña debe tener al menos 6 caracteres', 'error');
+      return;
+    }
+    try {
+      await this.adminRequest(`users/${userId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: newPassword })
+      });
+      this.showToast(`Contraseña de ${username} actualizada`, 'success');
+      await this.loadAdminAudit();
+    } catch (error) {
+      this.showToast(error.message, 'error');
+    }
   }
 
   async loadAdminDownloads() {
@@ -1051,17 +1378,18 @@ class DynatubeApp {
       const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/downloads?limit=50`);
       const dls = await res.json();
       el.innerHTML = `
-        <div class="admin-section-title">⬇️ Últimas Descargas</div>
+        <div class="admin-section-title">⬇️ Últimas Descargas Completadas en el Servidor</div>
         <div class="admin-table-wrap">
           <table>
-            <thead><tr><th>ID</th><th>Usuario</th><th>Título</th><th>Tipo</th><th>Fecha</th></tr></thead>
+            <thead><tr><th>ID</th><th>Usuario</th><th>Título</th><th>Tipo</th><th>Tamaño</th><th>Fecha</th></tr></thead>
             <tbody>
               ${dls.slice(0, 25).map(d => `
                 <tr>
                   <td><code style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">#${d.id}</code></td>
-                  <td><strong>${this.escapeHtml(d.username || 'Anónimo')}</strong></td>
-                  <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${this.escapeHtml(d.title)}</td>
-                  <td>${d.type === 'audio' ? '🎵 MP3' : '🎬 MP4'}</td>
+                  <td><strong>${this.escapeHtml(d.username || 'Invitado')}</strong></td>
+                  <td style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${this.escapeHtml(d.title)}</td>
+                  <td><span class="badge">${d.type === 'audio' ? '🎵 MP3' : '🎬 MP4'}</span></td>
+                  <td style="font-family:var(--font-mono);font-size:11.5px">${d.file_size ? (d.file_size / (1024 * 1024)).toFixed(1) + ' MB' : '—'}</td>
                   <td style="color:var(--text-secondary);font-family:var(--font-mono);font-size:11px">${new Date(d.date).toLocaleString()}</td>
                 </tr>
               `).join('')}
@@ -1079,10 +1407,10 @@ class DynatubeApp {
       const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/sessions`);
       const sessions = await res.json();
       el.innerHTML = `
-        <div class="admin-section-title">🔐 Sesiones Activas</div>
+        <div class="admin-section-title">🔐 Sesiones y Accesos Recientes</div>
         <div class="admin-table-wrap">
           <table>
-            <thead><tr><th>ID</th><th>Usuario</th><th>IP</th><th>Creada</th><th>Acción</th></tr></thead>
+            <thead><tr><th>ID</th><th>Usuario</th><th>Modo</th><th>Última Actividad</th><th>Acción</th></tr></thead>
             <tbody>
               ${sessions.map(s => `
                 <tr>
@@ -1145,7 +1473,7 @@ class DynatubeApp {
   }
 
   async adminForceCleanup() {
-    if (!confirm('¿Eliminar los archivos de las tareas finalizadas?')) return;
+    if (!confirm('¿Eliminar los archivos físicos de las tareas ya finalizadas?')) return;
     try {
       const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/cleanup`, { method: 'POST' });
       const data = await res.json();

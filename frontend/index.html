@@ -196,26 +196,123 @@
 
       <!-- ADMIN PAGE -->
       <section class="page" id="admin-page" style="overflow-y:auto;padding-bottom:50px">
-        <div class="admin-page-header">
-          <h2 class="admin-page-title">⚙️ Panel Admin</h2>
-          <button class="btn-refresh" id="btnRefreshAdminStats">↻ Actualizar</button>
+        <div class="admin-page-header admin-hero-bar">
+          <div>
+            <h2 class="admin-page-title">⚙️ Centro de Control Admin <span id="adminQueueStateBadge" class="badge badge-active">Cola Activa</span></h2>
+            <p class="stat-sublabel" style="margin:2px 0 0">Monitoreo en tiempo real, gestión de colas, almacenamiento y seguridad del servidor.</p>
+          </div>
+          <div class="admin-toolbar-actions">
+            <label class="admin-live-pill" title="Actualizar métricas y cola automáticamente cada 3 segundos">
+              <input type="checkbox" id="adminLiveToggle" checked>
+              <span class="live-dot"></span> En vivo
+            </label>
+            <button class="btn-cleanup-failed" type="button" id="btnAdminCleanupFailedTop" title="Borra las carpetas y archivos incompletos de descargas con error">
+              🧹 Limpiar descargas con error <span id="failedCleanupBadge" class="cleanup-badge" hidden>0</span>
+            </button>
+            <button class="btn-refresh" type="button" id="btnQuickToggleQueue">⏸ Pausar Cola</button>
+            <button class="btn-refresh" type="button" id="btnRefreshAdminStats">↻ Actualizar</button>
+          </div>
         </div>
 
-        <div class="admin-grid" id="adminStatsContent"></div>
+        <!-- PESTAÑAS INTERNAS DEL PANEL ADMIN -->
+        <nav class="admin-subnav" aria-label="Secciones de administración">
+          <button type="button" class="admin-tab-btn active" data-admin-tab="all">📋 Vista Completa</button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="overview">📊 Analíticas y Resumen</button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="queue">⚡ Cola y Almacenamiento</button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="users">👥 Usuarios y Sesiones</button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="system">🛠️ Ajustes y Diagnóstico</button>
+        </nav>
 
-        <section class="admin-section">
-          <div class="admin-page-header">
-            <h3>Diagnóstico del sistema</h3>
-            <button class="btn-refresh" type="button" id="btnAdminDiagnostics">Ejecutar diagnóstico</button>
+        <!-- SECCIÓN: TARJETAS KPI -->
+        <div class="admin-grid" id="adminStatsContent" data-admin-pane="overview"></div>
+
+        <!-- SECCIÓN: GRÁFICOS DINÁMICOS (7 DÍAS Y TOP USUARIOS) -->
+        <div class="admin-charts-row" id="adminChartsContent" data-admin-pane="overview"></div>
+
+        <!-- SECCIÓN: COLA DEL SERVIDOR Y GESTIÓN DE ERRORES -->
+        <section class="admin-section" data-admin-pane="queue">
+          <div class="admin-page-header" style="margin-bottom:12px">
+            <div>
+              <h3 style="margin:0">⚡ Cola del Servidor en Tiempo Real</h3>
+              <p id="adminJobCounts" aria-live="polite" style="margin:6px 0 0"></p>
+            </div>
+            <div class="table-controls">
+              <button class="btn-cleanup-failed" type="button" id="btnAdminCleanupFailedQueue">🧹 Borrar archivos de tareas con error</button>
+              <button class="btn-refresh" type="button" id="btnAdminBulkRetry">🔄 Reintentar fallidas</button>
+              <button class="btn-refresh" type="button" id="btnAdminFailures">⚠️ Ver solo errores</button>
+              <button class="btn-table btn-table-delete" type="button" id="btnAdminBulkCancel">⛔ Cancelar activas</button>
+            </div>
           </div>
-          <p id="adminDiagnosticsStatus" role="status"></p>
-          <div id="adminDiagnosticsTable" class="admin-table-scroll"></div>
+
+          <div class="control-row" style="margin-bottom:12px">
+            <label style="flex:1;min-width:180px">Buscar tarea / error
+              <input class="form-input" id="adminJobSearch" type="search" placeholder="Filtrar por título o mensaje de error...">
+            </label>
+            <label>Origen
+              <select class="form-input" id="adminJobOwner">
+                <option value="">Todos</option>
+                <option value="guest">Invitados</option>
+                <option value="account">Cuentas registradas</option>
+              </select>
+            </label>
+            <label>Estado
+              <select class="form-input" id="adminJobFilter">
+                <option value="">Todos</option>
+                <option value="pending">En espera</option>
+                <option value="downloading">Descargando</option>
+                <option value="pausing">Pausando</option>
+                <option value="paused">Pausadas</option>
+                <option value="cancelling">Cancelando</option>
+                <option value="completed">Completadas</option>
+                <option value="error">Con error</option>
+                <option value="cancelled">Canceladas</option>
+                <option value="expired">Vencidas</option>
+              </select>
+            </label>
+          </div>
+          <div id="adminJobsTable" class="admin-table-scroll"></div>
         </section>
 
-        <section class="admin-section">
-          <h3>Configuración de descargas</h3>
+        <!-- SECCIÓN: EXPLORADOR FÍSICO DE CARPETAS DE DESCARGA -->
+        <section class="admin-section" data-admin-pane="queue">
+          <div class="admin-page-header" style="margin-bottom:10px">
+            <div>
+              <h3 style="margin:0">💾 Explorador de Almacenamiento en Disco (<code>/downloads</code>)</h3>
+              <p class="stat-sublabel" style="margin:4px 0 0">Inspecciona carpetas físicas, archivos incompletos (<code>.part</code>) o huérfanos y libera espacio al instante.</p>
+            </div>
+            <button class="btn-refresh" type="button" id="btnRefreshStorage">↻ Escanear disco</button>
+          </div>
+          <div id="adminStorageTable" class="admin-table-scroll"></div>
+        </section>
+
+        <!-- SECCIÓN: GESTIÓN DE USUARIOS -->
+        <div class="admin-section" data-admin-pane="users">
+          <div class="admin-page-header" style="margin-bottom:12px">
+            <h3 style="margin:0">👥 Gestión de Usuarios del Sistema</h3>
+            <input class="form-input" id="adminUserSearch" type="search" placeholder="🔍 Buscar usuario o correo..." style="max-width:260px">
+          </div>
+          <form id="adminCreateUserForm" class="control-row admin-subcard" style="margin-bottom:14px">
+            <strong style="width:100%;font-size:13px;color:var(--accent-cyan)">➕ Crear nuevo usuario manualmente</strong>
+            <label>Usuario <input class="form-input" name="username" type="text" minlength="3" placeholder="ej. carlos" required></label>
+            <label>Email <input class="form-input" name="email" type="email" placeholder="carlos@correo.com"></label>
+            <label>Contraseña <input class="form-input" name="password" type="password" minlength="6" placeholder="Mínimo 6 caracteres" required></label>
+            <label class="control-check"><input name="is_admin" type="checkbox"> Hacer Administrador</label>
+            <button class="btn-refresh" type="submit">Crear cuenta</button>
+          </form>
+          <div id="adminUsersTable" class="admin-table-wrap"></div>
+        </div>
+
+        <!-- SECCIÓN: SESIONES ACTIVAS -->
+        <div class="admin-section" id="adminSessionsTable" data-admin-pane="users"></div>
+
+        <!-- SECCIÓN: ÚLTIMAS DESCARGAS -->
+        <div class="admin-section" id="adminDownloadsTable" data-admin-pane="overview"></div>
+
+        <!-- SECCIÓN: CONFIGURACIÓN DEL SERVIDOR -->
+        <section class="admin-section" data-admin-pane="system">
+          <h3>⚙️ Configuración de Descargas y Cuotas</h3>
           <form id="adminSettingsForm" class="control-row">
-            <label>Descargas simultáneas <input class="form-input" name="parallel_jobs" type="number" min="1" max="4" required></label>
+            <label>Descargas simultáneas <input class="form-input" name="parallel_jobs" type="number" min="1" max="8" required></label>
             <label>Retención de archivos (horas) <input class="form-input" name="retention_hours" type="number" min="1" max="720" required></label>
             <label>Duración de caché (segundos) <input class="form-input" name="cache_seconds" type="number" min="0" max="3600" required></label>
             <label>Límite por video (MB, 0 = sin límite) <input class="form-input" name="max_job_size_mb" type="number" min="0" max="500000" placeholder="10240"></label>
@@ -223,43 +320,35 @@
             <label class="control-check"><input name="queue_paused" type="checkbox"> Pausar inicio de nuevas tareas</label>
             <label class="control-check"><input name="guest_downloads" type="checkbox"> Permitir descargas de invitados</label>
             <label class="control-check"><input name="admin_unlimited_storage" type="checkbox" checked> Almacenamiento ilimitado para Administradores</label>
-            <button class="btn-refresh" type="submit">Guardar configuración</button>
-            <button class="btn-refresh" id="btnAdminCache" type="button">Vaciar caché</button>
+            <button class="btn-refresh" type="submit">💾 Guardar configuración</button>
+            <button class="btn-refresh" id="btnAdminCache" type="button">🧹 Vaciar caché de búsquedas</button>
           </form>
         </section>
 
-        <section class="admin-section">
-          <div class="control-row">
-            <button class="btn-refresh" type="button" id="btnAdminFailures">Ver errores</button>
-            <label>Origen <select class="form-input" id="adminJobOwner">
-              <option value="">Todos</option><option value="guest">Invitados</option>
-              <option value="account">Cuentas</option>
-            </select></label>
-            <h3>Cola del servidor</h3>
-            <label>Estado <select class="form-input" id="adminJobFilter">
-              <option value="">Todos</option><option value="pending">En espera</option>
-              <option value="downloading">Descargando</option><option value="pausing">Pausando</option>
-              <option value="paused">Pausadas</option><option value="cancelling">Cancelando</option>
-              <option value="completed">Completadas</option><option value="error">Con error</option>
-              <option value="cancelled">Canceladas</option><option value="expired">Vencidas</option>
-            </select></label>
+        <!-- SECCIÓN: DIAGNÓSTICO DEL SISTEMA -->
+        <section class="admin-section" data-admin-pane="system">
+          <div class="admin-page-header">
+            <h3>🩺 Diagnóstico de Salud del Sistema</h3>
+            <button class="btn-refresh" type="button" id="btnAdminDiagnostics">▶ Ejecutar diagnóstico completo</button>
           </div>
-          <p id="adminJobCounts" aria-live="polite"></p>
-          <div id="adminJobsTable" class="admin-table-scroll"></div>
+          <p id="adminDiagnosticsStatus" role="status"></p>
+          <div id="adminDiagnosticsTable" class="admin-table-scroll"></div>
         </section>
 
-        <div class="admin-section" id="adminUsersTable"></div>
-        <div class="admin-section" id="adminDownloadsTable"></div>
-        <div class="admin-section" id="adminSessionsTable"></div>
-        <section class="admin-section">
-          <h3>Actividad de administración</h3>
+        <!-- SECCIÓN: AUDITORÍA -->
+        <section class="admin-section" data-admin-pane="system">
+          <h3>📜 Registro de Actividad de Administración</h3>
           <div id="adminAuditTable" class="admin-table-scroll"></div>
         </section>
 
-        <div class="danger-zone">
-          <div class="danger-zone-title">🔥 Zona de Peligro</div>
-          <p class="danger-zone-desc">Estas acciones son irreversibles y afectan a todo el servidor.</p>
-          <button class="btn-danger" id="btnAdminCleanup">🗑️ Eliminar archivos de tareas finalizadas</button>
+        <!-- ZONA DE PELIGRO Y LIMPIEZA PROFUNDA -->
+        <div class="danger-zone" data-admin-pane="system">
+          <div class="danger-zone-title">🔥 Zona de Mantenimiento y Limpieza de Disco</div>
+          <p class="danger-zone-desc">Libera espacio eliminando archivos incompletos de descargas con error o purga los archivos de descargas ya finalizadas.</p>
+          <div class="control-row" style="margin-top:10px">
+            <button class="btn-cleanup-failed" type="button" id="btnDangerCleanupFailed">🧹 Borrar archivos que no se descargaron por error</button>
+            <button class="btn-danger" type="button" id="btnAdminCleanup" style="margin-top:0">🗑️ Eliminar archivos de tareas finalizadas</button>
+          </div>
         </div>
       </section>
 
