@@ -874,7 +874,10 @@ class DynatubeApp {
       retention_hours: fields.retention_hours.valueAsNumber,
       cache_seconds: fields.cache_seconds.valueAsNumber,
       queue_paused: fields.queue_paused.checked,
-      guest_downloads: fields.guest_downloads.checked
+      guest_downloads: fields.guest_downloads.checked,
+      max_job_size_mb: fields.max_job_size_mb ? (isNaN(fields.max_job_size_mb.valueAsNumber) ? 0 : fields.max_job_size_mb.valueAsNumber) : 10240,
+      max_user_quota_mb: fields.max_user_quota_mb ? (isNaN(fields.max_user_quota_mb.valueAsNumber) ? 0 : fields.max_user_quota_mb.valueAsNumber) : 51200,
+      admin_unlimited_storage: fields.admin_unlimited_storage ? fields.admin_unlimited_storage.checked : true
     };
     try {
       await this.adminRequest('settings', {

@@ -218,8 +218,11 @@
             <label>Descargas simultáneas <input class="form-input" name="parallel_jobs" type="number" min="1" max="4" required></label>
             <label>Retención de archivos (horas) <input class="form-input" name="retention_hours" type="number" min="1" max="720" required></label>
             <label>Duración de caché (segundos) <input class="form-input" name="cache_seconds" type="number" min="0" max="3600" required></label>
+            <label>Límite por video (MB, 0 = sin límite) <input class="form-input" name="max_job_size_mb" type="number" min="0" max="500000" placeholder="10240"></label>
+            <label>Cuota por usuario (MB, 0 = sin límite) <input class="form-input" name="max_user_quota_mb" type="number" min="0" max="1000000" placeholder="51200"></label>
             <label class="control-check"><input name="queue_paused" type="checkbox"> Pausar inicio de nuevas tareas</label>
             <label class="control-check"><input name="guest_downloads" type="checkbox"> Permitir descargas de invitados</label>
+            <label class="control-check"><input name="admin_unlimited_storage" type="checkbox" checked> Almacenamiento ilimitado para Administradores</label>
             <button class="btn-refresh" type="submit">Guardar configuración</button>
             <button class="btn-refresh" id="btnAdminCache" type="button">Vaciar caché</button>
           </form>

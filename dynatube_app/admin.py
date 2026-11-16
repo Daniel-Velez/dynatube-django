@@ -4,10 +4,24 @@ from .models import AppSettings, DownloadJob, DownloadHistory, AdminEvent
 
 @admin.register(AppSettings)
 class AppSettingsAdmin(admin.ModelAdmin):
-    list_display = ('id', 'parallel_jobs', 'queue_paused', 'guest_downloads', 'retention_hours', 'cache_seconds')
+    list_display = (
+        'id', 'parallel_jobs', 'queue_paused', 'guest_downloads',
+        'max_job_size_mb', 'max_user_quota_mb', 'admin_unlimited_storage',
+        'retention_hours', 'cache_seconds'
+    )
+    fieldsets = (
+        ('Rendimiento y Cola', {
+            'fields': ('parallel_jobs', 'queue_paused', 'guest_downloads')
+        }),
+        ('Límites de Almacenamiento (0 = Ilimitado)', {
+            'fields': ('max_job_size_mb', 'max_user_quota_mb', 'max_total_storage_mb', 'admin_unlimited_storage')
+        }),
+        ('Caché y Retención', {
+            'fields': ('retention_hours', 'cache_seconds')
+        }),
+    )
 
     def has_add_permission(self, request):
-        # Only 1 settings row allowed
         return not AppSettings.objects.exists()
 
 

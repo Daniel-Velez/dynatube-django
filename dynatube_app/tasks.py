@@ -33,9 +33,11 @@ def execute_download_task(self, task_id):
         job.save(update_fields=['status', 'attempts', 'error', 'updated_at'])
 
         # Storage budget check
+        app_settings = AppSettings.get_settings()
+        is_admin = bool(job.user and (job.user.is_staff or job.user.is_superuser))
         owner_clause = {'user': job.user} if job.user else {'guest_id': job.guest_id, 'user__isnull': True}
         owned_ids = list(DownloadJob.objects.filter(**owner_clause).values_list('id', flat=True))
-        err = storage_error(downloads_dir, job_dir, owned_ids)
+        err = storage_error(downloads_dir, job_dir, owned_ids, user=job.user, is_admin=is_admin, app_settings=app_settings)
         if err:
             job.status = 'error'
             job.error = err
@@ -66,7 +68,14 @@ def execute_download_task(self, task_id):
             'titulo': job.titulo,
         }
 
-        transfer(task_dict, job_dir, progress_callback=progress_callback, cancel_check=cancel_check)
+        if is_admin and app_settings.admin_unlimited_storage:
+            max_bytes = None
+        elif app_settings.max_job_size_mb > 0:
+            max_bytes = app_settings.max_job_size_mb * 1024 * 1024
+        else:
+            max_bytes = None
+
+        transfer(task_dict, job_dir, progress_callback=progress_callback, cancel_check=cancel_check, max_bytes=max_bytes)
 
         # Check status after transfer
         job.refresh_from_db()

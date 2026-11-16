@@ -272,16 +272,19 @@ def start_download_view(request):
     if not user and not app_settings.guest_downloads:
         return Response({'error': 'Las descargas de invitados están desactivadas'}, status=status.HTTP_403_FORBIDDEN)
 
+    is_admin = bool(user and (user.is_staff or user.is_superuser))
+
     # Check quotas
     if not user:
         guest_count = DownloadJob.objects.filter(user__isnull=True, status__in=ACTIVE_STATUSES).count()
         if guest_count >= 20:
             return Response({'error': 'La cola de invitados está llena. Intenta más tarde'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
-    user_clause = {'user': user} if user else {'guest_id': guest_id, 'user__isnull': True}
-    owner_active_count = DownloadJob.objects.filter(status__in=ACTIVE_STATUSES, **user_clause).count()
-    if owner_active_count >= 10:
-        return Response({'error': 'Ya tienes 10 tareas en la cola'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+    if not is_admin:
+        user_clause = {'user': user} if user else {'guest_id': guest_id, 'user__isnull': True}
+        owner_active_count = DownloadJob.objects.filter(status__in=ACTIVE_STATUSES, **user_clause).count()
+        if owner_active_count >= 10:
+            return Response({'error': 'Ya tienes 10 tareas en la cola'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
     global_active = DownloadJob.objects.filter(status__in=ACTIVE_STATUSES).count()
     if global_active >= 100:
@@ -368,15 +371,22 @@ def task_detail_view(request, task_id):
         return Response({'task_id': str(job.id), 'status': job.status, 'priority_at': job.priority_at})
 
     if action == 'retry' and job.status in ('error', 'cancelled', 'expired'):
+        target_user = user or job.user
         new_job = DownloadJob.objects.create(
-            user=job.user,
-            guest_id=job.guest_id,
+            user=target_user,
+            guest_id=job.guest_id if not target_user else None,
             url=job.url,
             tipo=job.tipo,
             format_id=job.format_id,
             titulo=job.titulo,
             status='pending',
         )
+        if 'test' not in sys.argv:
+            try:
+                from .tasks import execute_download_task
+                execute_download_task.delay(str(new_job.id))
+            except Exception:
+                get_queue_worker().start()
         return Response({'task_id': str(new_job.id), 'status': 'pending'}, status=status.HTTP_202_ACCEPTED)
 
     transitions = {
@@ -744,10 +754,10 @@ def admin_settings_view(request):
         return Response(app_settings.to_dict())
 
     data = request.data
-    for field in ['parallel_jobs', 'retention_hours', 'cache_seconds']:
-        if field in data and isinstance(data[field], int):
-            setattr(app_settings, field, data[field])
-    for field in ['queue_paused', 'guest_downloads']:
+    for field in ['parallel_jobs', 'retention_hours', 'cache_seconds', 'max_job_size_mb', 'max_user_quota_mb', 'max_total_storage_mb']:
+        if field in data and isinstance(data[field], (int, float)):
+            setattr(app_settings, field, int(data[field]))
+    for field in ['queue_paused', 'guest_downloads', 'admin_unlimited_storage']:
         if field in data and isinstance(data[field], bool):
             setattr(app_settings, field, data[field])
 
@@ -823,14 +833,20 @@ def admin_control_job_view(request, task_id, action):
             return Response({'task_id': str(job.id), 'status': next_status})
     elif action == 'retry':
         new_job = DownloadJob.objects.create(
-            user=job.user,
-            guest_id=job.guest_id,
+            user=job.user or request.user,
+            guest_id=job.guest_id if not (job.user or request.user) else None,
             url=job.url,
             tipo=job.tipo,
             format_id=job.format_id,
             titulo=job.titulo,
             status='pending',
         )
+        if 'test' not in sys.argv:
+            try:
+                from .tasks import execute_download_task
+                execute_download_task.delay(str(new_job.id))
+            except Exception:
+                get_queue_worker().start()
         AdminEvent.objects.create(actor=request.user, action='task_retry', target=str(task_id))
         return Response({'task_id': str(new_job.id), 'status': 'pending'}, status=status.HTTP_202_ACCEPTED)
 

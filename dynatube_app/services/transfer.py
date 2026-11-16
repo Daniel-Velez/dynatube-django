@@ -10,7 +10,6 @@ from yt_dlp.postprocessor.ffmpeg import (
     FFmpegVideoConvertorPP,
     FFmpegVideoRemuxerPP,
 )
-from .storage import JOB_BYTES
 from .media import ytdlp_cookie_options
 
 
@@ -23,7 +22,7 @@ class FastMp4PostProcessor(FFmpegVideoRemuxerPP):
             return FFmpegVideoConvertorPP(self._downloader, preferedformat="mp4").run(info)
 
 
-def transfer(task: dict, directory: Path, progress_callback=None, cancel_check=None):
+def transfer(task: dict, directory: Path, progress_callback=None, cancel_check=None, max_bytes: int = None):
     """
     Downloads media using yt_dlp and processes via FFmpeg.
     """
@@ -36,8 +35,9 @@ def transfer(task: dict, directory: Path, progress_callback=None, cancel_check=N
             raise yt_dlp.utils.DownloadError("Descarga cancelada por el usuario")
 
         downloaded = data.get("downloaded_bytes") or 0
-        if downloaded >= JOB_BYTES:
-            raise yt_dlp.utils.DownloadError("La descarga superó el límite de 1 GiB")
+        if max_bytes and downloaded >= max_bytes:
+            limit_str = f"{round(max_bytes / 1073741824, 1)} GiB" if max_bytes >= 1073741824 else f"{round(max_bytes / 1048576, 1)} MB"
+            raise yt_dlp.utils.DownloadError(f"La descarga superó el límite individual de {limit_str}")
 
         if data["status"] == "downloading":
             now = time.monotonic()
@@ -66,7 +66,6 @@ def transfer(task: dict, directory: Path, progress_callback=None, cancel_check=N
         "noprogress": True,
         "noplaylist": True,
         "continuedl": True,
-        "max_filesize": JOB_BYTES,
         "socket_timeout": 15,
         "retries": 2,
         "fragment_retries": 2,
@@ -75,6 +74,8 @@ def transfer(task: dict, directory: Path, progress_callback=None, cancel_check=N
         "js_runtimes": {"node": {}, "deno": {}},
         **ytdlp_cookie_options(),
     }
+    if max_bytes:
+        opts["max_filesize"] = max_bytes
 
     if ffmpeg_location:
         opts["ffmpeg_location"] = ffmpeg_location

@@ -12,6 +12,10 @@ class AppSettings(models.Model):
     guest_downloads = models.BooleanField(default=True)
     retention_hours = models.IntegerField(default=24)
     cache_seconds = models.IntegerField(default=180)
+    max_job_size_mb = models.IntegerField(default=10240, help_text="Límite por video en MB (0 = sin límite)")
+    max_user_quota_mb = models.IntegerField(default=51200, help_text="Cuota total por usuario o invitado en MB (0 = sin límite)")
+    max_total_storage_mb = models.IntegerField(default=102400, help_text="Límite global de almacenamiento en MB (0 = sin límite)")
+    admin_unlimited_storage = models.BooleanField(default=True, help_text="Almacenamiento ilimitado para administradores")
 
     class Meta:
         verbose_name = "App Settings"
@@ -29,6 +33,10 @@ class AppSettings(models.Model):
             'guest_downloads': self.guest_downloads,
             'retention_hours': self.retention_hours,
             'cache_seconds': self.cache_seconds,
+            'max_job_size_mb': self.max_job_size_mb,
+            'max_user_quota_mb': self.max_user_quota_mb,
+            'max_total_storage_mb': self.max_total_storage_mb,
+            'admin_unlimited_storage': self.admin_unlimited_storage,
         }
 
     def __str__(self):
