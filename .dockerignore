@@ -1,0 +1,12 @@
+venv_django
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+db.sqlite3
+downloads/
+temp/
+bin/
+.git
+.gitignore
+.env

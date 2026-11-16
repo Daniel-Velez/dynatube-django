@@ -1,0 +1,15 @@
+.auth-screen { position: fixed; inset: 0; z-index: 40; display: none; justify-content: center; align-items: safe center; overflow: auto; padding: 16px; background: #090a15bb; }
+.auth-container { position: relative; width: min(100%, 430px); background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 16px; padding: 20px; box-shadow: var(--shadow); }
+.btn-close-auth { position: absolute; top: 12px; right: 12px; }
+.auth-logo { padding-inline-end: 44px; }
+.auth-form { display: none; margin-top: 18px; }
+.auth-form.active { display: grid; gap: 11px; }
+.auth-title { font-size: 24px; letter-spacing: -.03em; }
+.form-group { display: grid; gap: 5px; }
+.form-group label, .auth-switch { color: var(--text-secondary); font-size: 13px; }
+.auth-switch a { color: var(--accent-purple); font-weight: 700; }
+.form-error { color: var(--accent-red); }
+.form-success { color: var(--accent-green); }
+
+.auth-screen { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; color: var(--text-primary); }
+.auth-screen[open] { display: flex; }

@@ -1,0 +1,18 @@
+.admin-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 12px; margin-bottom: 18px; }
+.admin-stat-card, .admin-section, .danger-zone { min-width: 0; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 13px; padding: clamp(12px, 2vw, 20px); }
+.stat-value { color: var(--accent-cyan); font-size: clamp(20px, 3vw, 28px); font-weight: 800; line-height: 1.2; overflow-wrap: anywhere; }
+.stat-label, .admin-section-title, .danger-zone-title { font-weight: 750; margin-block: 5px; }
+.stat-sublabel, .danger-zone-desc, #adminJobCounts { color: var(--text-secondary); font-size: 13px; }
+.admin-section, .danger-zone { margin-bottom: 14px; }
+.admin-table-wrap, .admin-table-scroll { overflow-x: auto; max-width: 100%; }
+.admin-section table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.admin-section :is(th, td) { padding: 9px; text-align: start; vertical-align: top; border-bottom: 1px solid var(--border-color); }
+.admin-section th { color: var(--text-secondary); background: var(--bg-secondary); white-space: nowrap; }
+.admin-section td { overflow-wrap: anywhere; }
+.table-controls { display: flex; gap: 5px; flex-wrap: wrap; min-width: 75px; }
+.btn-table { font-size: 12px; padding: 5px 7px; margin: 2px; }
+.badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 12px; font-weight: 700; background: var(--bg-secondary); }
+.badge-admin { color: var(--accent-purple); }
+.badge-active, .btn-table-activate { color: var(--accent-green); }
+.badge-inactive, .btn-table-delete, .btn-table-revoke { color: var(--accent-red); }
+.danger-zone .btn-danger { margin-top: 8px; }

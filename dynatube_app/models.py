@@ -1,0 +1,125 @@
+import uuid
+from django.db import models
+from django.contrib.auth import get_user_model
+from django.utils import timezone
+
+User = get_user_model()
+
+
+class AppSettings(models.Model):
+    parallel_jobs = models.IntegerField(default=2)
+    queue_paused = models.BooleanField(default=False)
+    guest_downloads = models.BooleanField(default=True)
+    retention_hours = models.IntegerField(default=24)
+    cache_seconds = models.IntegerField(default=180)
+
+    class Meta:
+        verbose_name = "App Settings"
+        verbose_name_plural = "App Settings"
+
+    @classmethod
+    def get_settings(cls):
+        obj, _ = cls.objects.get_or_create(id=1)
+        return obj
+
+    def to_dict(self):
+        return {
+            'parallel_jobs': self.parallel_jobs,
+            'queue_paused': self.queue_paused,
+            'guest_downloads': self.guest_downloads,
+            'retention_hours': self.retention_hours,
+            'cache_seconds': self.cache_seconds,
+        }
+
+    def __str__(self):
+        return f"Settings (Parallel: {self.parallel_jobs}, Paused: {self.queue_paused})"
+
+
+class DownloadJob(models.Model):
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('downloading', 'Downloading'),
+        ('pausing', 'Pausing'),
+        ('paused', 'Paused'),
+        ('cancelling', 'Cancelling'),
+        ('cancelled', 'Cancelled'),
+        ('completed', 'Completed'),
+        ('error', 'Error'),
+        ('expired', 'Expired'),
+    ]
+
+    TIPO_CHOICES = [
+        ('audio', 'Audio'),
+        ('video', 'Video'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='download_jobs')
+    guest_id = models.CharField(max_length=64, null=True, blank=True, db_index=True)
+    url = models.TextField()
+    tipo = models.CharField(max_length=10, choices=TIPO_CHOICES, default='video')
+    format_id = models.CharField(max_length=50, null=True, blank=True)
+    titulo = models.CharField(max_length=300)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
+    progress = models.IntegerField(default=0)
+    downloaded_mb = models.FloatField(null=True, blank=True)
+    total_mb = models.FloatField(null=True, blank=True)
+    error = models.TextField(null=True, blank=True)
+    attempts = models.IntegerField(default=0)
+    priority_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    files_removed = models.BooleanField(default=False)
+    dismissed = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['status', 'created_at']),
+            models.Index(fields=['user', 'guest_id', '-created_at']),
+            models.Index(fields=['priority_at', 'created_at']),
+        ]
+
+    def __str__(self):
+        return f"[{self.status.upper()}] {self.titulo[:40]} ({self.tipo})"
+
+
+class DownloadHistory(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='downloads')
+    task = models.ForeignKey(DownloadJob, null=True, blank=True, on_delete=models.SET_NULL, related_name='history_entries')
+    video_id = models.CharField(max_length=255)
+    title = models.TextField()
+    thumbnail_url = models.TextField(null=True, blank=True)
+    file_path = models.TextField(null=True, blank=True)
+    file_size = models.BigIntegerField(null=True, blank=True)
+    format = models.CharField(max_length=50, null=True, blank=True)
+    type = models.CharField(max_length=20, default='video')
+    status = models.CharField(max_length=50, default='completed')
+    date = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        verbose_name = "Download History"
+        verbose_name_plural = "Download Histories"
+        ordering = ['-date', '-id']
+        indexes = [
+            models.Index(fields=['user', '-date']),
+        ]
+
+    def __str__(self):
+        return f"{self.user.username}: {self.title[:40]}"
+
+
+class AdminEvent(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    actor = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='admin_actions')
+    action = models.CharField(max_length=100)
+    target = models.TextField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        actor_name = self.actor.username if self.actor else "System"
+        return f"{self.created_at:%Y-%m-%d %H:%M} [{actor_name}] {self.action}: {self.target or ''}"
