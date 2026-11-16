@@ -39,6 +39,7 @@ services:
       USE_X_ACCEL_REDIRECT: "true"
       SECRET_KEY: ${SECRET_KEY:-dynatube-django-secret-production-key}
       DEBUG: "false"
+      CSRF_TRUSTED_ORIGINS: "http://localhost,http://localhost:8000,http://127.0.0.1,http://127.0.0.1:8000"
       DOWNLOADS_DIR: /app/downloads
       TEMP_DIR: /app/temp
     depends_on:
@@ -57,6 +58,7 @@ services:
     entrypoint: []
     command: celery -A dynatube_django worker -l INFO -c 2
     environment:
+      C_FORCE_ROOT: "true"
       DB_HOST: db
       DB_PORT: "5432"
       DB_NAME: ${DB_NAME:-dynatube}

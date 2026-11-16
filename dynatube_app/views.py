@@ -440,8 +440,11 @@ def task_stream_view(request):
         for _ in range(60):  # Stream for up to 60 seconds per HTTP connection
             if user:
                 tasks = DownloadJob.objects.filter(user=user, dismissed=False).exclude(status__in=['expired', 'cancelled'])
-            else:
+            elif guest_id:
                 tasks = DownloadJob.objects.filter(guest_id=guest_id, user__isnull=True, dismissed=False).exclude(status__in=['expired', 'cancelled'])
+            else:
+                # Direct browser visit without session cookie (monitoring): stream active tasks
+                tasks = DownloadJob.objects.filter(dismissed=False).exclude(status__in=['expired', 'cancelled'])
             payload = [task_to_dict(t, request) for t in tasks.order_by('-created_at')[:20]]
             yield f"data: {json.dumps(payload)}\n\n"
             time.sleep(1)
