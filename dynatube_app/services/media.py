@@ -7,6 +7,7 @@ from io import StringIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from django.conf import settings
+from django.core.cache import cache
 import yt_dlp
 
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
@@ -36,40 +37,33 @@ def youtube_url(value: str) -> str | None:
     return None
 
 
-class MetadataCache:
-    def __init__(self):
-        self.entries = OrderedDict()
-        self.lock = threading.Lock()
-        self.loads = tuple(threading.Lock() for _ in range(16))
-        self.generation = 0
-
+class DistributedMetadataCache:
+    """Uses Django's cache backend (Redis in production, LocMem in local)."""
     def get(self, key, load, ttl):
-        with self.loads[hash(key) % len(self.loads)]:
-            return self.get_or_load(key, load, ttl)
+        cache_key = f"yt_meta:{hash(key)}"
+        try:
+            cached_val = cache.get(cache_key)
+            if cached_val is not None:
+                return cached_val
+        except Exception:
+            pass
 
-    def get_or_load(self, key, load, ttl):
-        with self.lock:
-            generation = self.generation
-            entry = self.entries.get(key)
-            if entry and entry[0] > time.monotonic():
-                self.entries.move_to_end(key)
-                return entry[1]
         value = load()
-        with self.lock:
-            if value is not None and generation == self.generation and ttl:
-                self.entries[key] = (time.monotonic() + ttl, value)
-                self.entries.move_to_end(key)
-                if len(self.entries) > 128:
-                    self.entries.popitem(last=False)
+        if value is not None and ttl:
+            try:
+                cache.set(cache_key, value, timeout=ttl)
+            except Exception:
+                pass
         return value
 
     def clear(self):
-        with self.lock:
-            self.entries.clear()
-            self.generation += 1
+        try:
+            cache.clear()
+        except Exception:
+            pass
 
 
-metadata_cache = MetadataCache()
+metadata_cache = DistributedMetadataCache()
 
 
 def ytdlp_cookie_options():

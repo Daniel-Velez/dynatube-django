@@ -1,78 +1,94 @@
 # DynaTube Django
 
-Versión re-arquitecturada de DynaTube sobre el framework **Django 6 + Django REST Framework**, diseñada para reemplazar la versión basada en Flask con un ORM robusto, migraciones automáticas, panel administrativo integrado, autenticación nativa y cola asíncrona desacoplada.
+Versión re-arquitecturada y escalable de DynaTube sobre **Django 6 + Django REST Framework + Celery + Redis + Nginx**, diseñada para soportar alta concurrencia de descargas, transcodificación en background desacoplada y entrega acelerada de archivos.
 
 ---
 
-## 🚀 Comparativa: Flask (`DynaTube-web`) vs Django (`dynatube_django`)
+## 🚀 Arquitectura de Escalamiento
 
-| Característica | Versión Flask (`DynaTube-web`) | Versión Django (`dynatube_django`) |
-| :--- | :--- | :--- |
-| **Base de Datos y ORM** | Consultas SQL directas con `psycopg2`. Sin ORM. | **Django ORM** con soporte para SQLite (desarrollo rápido) y PostgreSQL (producción). |
-| **Migraciones** | Manuales en código (`queue.migrate()`), propensas a errores. | **Migraciones automáticas de Django** (`makemigrations` / `migrate`). |
-| **Panel de Administración** | Creado a mano (~300 líneas de endpoints y vistas JS). | **Django Admin** nativo (`/django-admin/`) + API REST compatible (`/api/admin/`). |
-| **Autenticación y Seguridad** | JWT personalizado con tabla de sesiones manual en PostgreSQL. | **Django Auth + SimpleJWT**, protección CSRF, sanitización y permisos granulares. |
-| **Gestión de Archivos y Binarios** | Dependiente de que `ffmpeg` esté en el PATH global del sistema. | Incluye `bin/` local con auto-inyección en el `PATH` de ejecución. |
-| **Cola de Descargas** | Hilo demonio acoplado a Gunicorn (frágil ante múltiples workers). | **QueueWorker desacoplable** con `python manage.py run_worker` o hilo integrado. |
-| **Pruebas Automatizadas** | Sin suite de pruebas nativa automatizada. | Suite de tests Django nativa (`python manage.py test`) con 100% de éxito. |
-
----
-
-## 🛠️ Instalación y Ejecución Local
-
-### 1. Requisitos
-- Python 3.12+ (o 3.13)
-- Node.js (opcional, para JavaScript de yt-dlp)
-- FFmpeg (ya incluido en la carpeta `bin/` para Windows, o instalado en el sistema)
-
-### 2. Configuración
-1. Clona o ubícate en el directorio del proyecto:
-   ```powershell
-   cd dynatube_django
-   ```
-
-2. Configura las dependencias:
-   ```powershell
-   python -m pip install -r requirements.txt
-   ```
-
-3. Aplica las migraciones:
-   ```powershell
-   python manage.py migrate
-   ```
-
-4. Crea o usa el superusuario administrador (se inicializa por defecto con `admin` / `admin1234`):
-   ```powershell
-   python manage.py createsuperuser
-   ```
-
-### 3. Iniciar la Aplicación
-Inicia el servidor web Django:
-```powershell
-python manage.py runserver 127.0.0.1:8000
 ```
-
-Abre tu navegador en [http://localhost:8000](http://localhost:8000).
-
-*(Opcional)* Si deseas ejecutar el worker de descargas en un proceso independiente:
-```powershell
-python manage.py run_worker
+Navegador Cliente
+       │
+       ▼ (Puerto 80 / 8000)
+┌────────────────────────────────────────────────────────┐
+│  Nginx Reverse Proxy                                   │
+│  - Servidor de estáticos (/static/) en caché          │
+│  - Descargas directas de alta velocidad con X-Accel    │
+│  - Streaming en tiempo real (SSE)                      │
+└─────────────────────────┬──────────────────────────────┘
+                          │ (Proxy HTTP)
+                          ▼
+┌────────────────────────────────────────────────────────┐
+│  Django Web (Gunicorn WSGI)                           │
+│  - API REST, Autenticación JWT y Admin Django          │
+│  - Caché de búsquedas compartida en Redis              │
+└────────────┬─────────────────────────────┬─────────────┘
+             │                             │
+             ▼                             ▼
+┌─────────────────────────┐   ┌──────────────────────────┐
+│  PostgreSQL 15          │   │  Redis 7                 │
+│  Base de Datos          │   │  Message Broker & Cache  │
+└─────────────────────────┘   └────────────┬─────────────┘
+                                           │
+                                           ▼ (Tareas Celery)
+                              ┌──────────────────────────┐
+                              │  Celery Workers          │
+                              │  (Escalable horizontal)  │
+                              │  - Descargas yt-dlp      │
+                              │  - Conversión FFmpeg     │
+                              │  - Limpieza periódica    │
+                              └────────────┬─────────────┘
+                                           │
+                                           ▼
+                              ┌──────────────────────────┐
+                              │  Volumen Compartido      │
+                              │  (shared_downloads)      │
+                              └──────────────────────────┘
 ```
 
 ---
 
-## 🐳 Ejecución con Docker Compose
+## 🐳 Despliegue de Alta Concurrencia con Docker
 
+Toda la infraestructura distribuida está orquestada mediante Docker Compose:
+
+### 1. Iniciar el cluster completo
 ```powershell
 docker compose up -d --build
 ```
-La aplicación se levantará en el puerto 8000 con base de datos PostgreSQL 15 y dependencias completas.
+
+Esto levantará automáticamente 5 contenedores:
+1. `db`: Base de datos PostgreSQL 15.
+2. `redis`: Broker de mensajes en memoria y caché distribuida.
+3. `web`: Servidor web Django ejecutándose en Gunicorn.
+4. `celery_worker`: Worker dedicado para yt-dlp y FFmpeg.
+5. `nginx`: Reverse Proxy optimizado con compresión Gzip y entrega directa de archivos.
+
+### 2. Escalar Workers bajo demanda
+Si tienes muchos usuarios descargando al mismo tiempo y necesitas más potencia de CPU:
+```powershell
+docker compose up -d --scale celery_worker=3
+```
+¡Ahora tendrás 3 procesos de descarga simultáneos en paralelo sin saturar el servidor web!
 
 ---
 
-## 🧪 Pruebas Unitarias
+## 💻 Desarrollo Local (Sin Docker)
 
-Ejecuta el conjunto de pruebas con:
+Para desarrollar o probar cambios rápidos sin consumir recursos de Docker:
+
+```powershell
+# 1. Aplicar migraciones
+python manage.py migrate
+
+# 2. Iniciar el servidor de desarrollo
+python manage.py runserver 127.0.0.1:8000
+```
+
+---
+
+## 🧪 Pruebas Automatizadas
+
 ```powershell
 python manage.py test
 ```

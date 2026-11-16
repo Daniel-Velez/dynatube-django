@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import sys
 import uuid
 from pathlib import Path
 
@@ -9,7 +10,8 @@ from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.db import connection, models, transaction
 from django.db.models import Count, Q
-from django.http import FileResponse, Http404, HttpResponse, JsonResponse
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse, StreamingHttpResponse
+import time
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework import permissions, status
@@ -294,8 +296,13 @@ def start_download_view(request):
         titulo=titulo or 'Video',
         status='pending',
     )
-    # Ensure worker is alive
-    get_queue_worker().start()
+    # Dispatch via Celery if available, otherwise trigger local worker
+    if 'test' not in sys.argv:
+        try:
+            from .tasks import execute_download_task
+            execute_download_task.delay(str(job.id))
+        except Exception:
+            get_queue_worker().start()
 
     return Response({'task_id': str(job.id), 'status': 'pending'}, status=status.HTTP_202_ACCEPTED)
 
@@ -415,7 +422,33 @@ def download_file_view(request, task_id):
             return JsonResponse({'error': 'El archivo físico ya no está en el servidor'}, status=404)
 
     clean_name = sanitize_filename(job.titulo)
+    if getattr(settings, 'USE_X_ACCEL_REDIRECT', False):
+        response = HttpResponse()
+        response['Content-Type'] = 'application/octet-stream'
+        response['Content-Disposition'] = f'attachment; filename="{clean_name}.{ext}"'
+        response['X-Accel-Redirect'] = f'/internal_downloads/{task_id}/media.{ext}'
+        return response
+
     response = FileResponse(open(file_path, 'rb'), as_attachment=True, filename=f"{clean_name}.{ext}")
+    return response
+
+
+def task_stream_view(request):
+    """Server-Sent Events (SSE) endpoint to stream live task updates to the browser."""
+    def event_stream():
+        user, guest_id = get_request_identity(request)
+        for _ in range(60):  # Stream for up to 60 seconds per HTTP connection
+            if user:
+                tasks = DownloadJob.objects.filter(user=user, dismissed=False).exclude(status__in=['expired', 'cancelled'])
+            else:
+                tasks = DownloadJob.objects.filter(guest_id=guest_id, user__isnull=True, dismissed=False).exclude(status__in=['expired', 'cancelled'])
+            payload = [task_to_dict(t, request) for t in tasks.order_by('-created_at')[:20]]
+            yield f"data: {json.dumps(payload)}\n\n"
+            time.sleep(1)
+
+    response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
+    response['Cache-Control'] = 'no-cache'
+    response['X-Accel-Buffering'] = 'no'
     return response
 
 

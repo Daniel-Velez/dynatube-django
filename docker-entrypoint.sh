@@ -4,6 +4,9 @@ set -e
 echo "==> Aplicando migraciones de base de datos..."
 python manage.py migrate --noinput
 
+echo "==> Recopilando archivos estáticos para Nginx..."
+python manage.py collectstatic --noinput
+
 echo "==> Verificando usuario administrador y configuración inicial..."
 python manage.py shell -c "
 from django.contrib.auth import get_user_model

@@ -16,6 +16,7 @@ urlpatterns = [
     # Downloads & Tasks
     path('download', views.start_download_view, name='start_download'),
     path('tasks', views.list_tasks_view, name='list_tasks'),
+    path('tasks/stream', views.task_stream_view, name='tasks_stream'),
     path('tasks/completed', views.dismiss_completed_tasks_view, name='dismiss_completed_tasks'),
     path('task/<uuid:task_id>', views.task_detail_view, name='task_detail'),
     path('download/<uuid:task_id>', views.download_file_view, name='download_file'),
