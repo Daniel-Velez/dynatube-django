@@ -1,0 +1,61 @@
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: audit
+      POSTGRES_USER: audit
+      POSTGRES_PASSWORD: disposable-audit-database
+    tmpfs: /var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U audit -d audit]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+  tests:
+    image: dynatube-integration:local
+    build: ..
+    entrypoint: []
+    command: python manage.py test --noinput --verbosity 1
+    working_dir: /app
+    environment: &environment
+      DEBUG: 'true'
+      DB_HOST: db
+      DB_NAME: audit
+      DB_USER: audit
+      DB_PASSWORD: disposable-audit-database
+      REDIS_URL: redis://redis:6379/0
+      REDIS_CACHE_URL: redis://redis:6379/1
+      DOWNLOADS_DIR: /work/downloads
+      TEMP_DIR: /work/temp
+      JOB_EXECUTOR: celery
+    volumes:
+      - ../:/app:ro
+    tmpfs: /work
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  pipeline:
+    image: dynatube-integration:local
+    build: ..
+    entrypoint: []
+    command: python tests/integration_pipeline.py
+    working_dir: /app
+    environment: *environment
+    volumes:
+      - ../:/app:ro
+    tmpfs: /work
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+

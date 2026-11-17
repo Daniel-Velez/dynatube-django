@@ -1,3 +1,23 @@
+x-app-environment: &app-environment
+  DB_HOST: db
+  DB_PORT: "5432"
+  DB_NAME: ${DB_NAME:-dynatube}
+  DB_USER: ${DB_USER:-postgres}
+  DB_PASSWORD: ${DB_PASSWORD:?Configura DB_PASSWORD en .env}
+  REDIS_URL: redis://redis:6379/0
+  REDIS_CACHE_URL: redis://redis:6379/1
+  SECRET_KEY: ${SECRET_KEY:?Configura una SECRET_KEY aleatoria en .env}
+  DEBUG: "false"
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1}
+  COOKIE_SECURE: ${COOKIE_SECURE:-true}
+  CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-http://localhost,http://localhost:8000}
+  DOWNLOADS_DIR: /app/downloads
+  TEMP_DIR: /app/temp
+  JOB_EXECUTOR: celery
+  JOB_TIMEOUT_SECONDS: ${JOB_TIMEOUT_SECONDS:-3600}
+  MAX_EXECUTION_BYTES: ${MAX_EXECUTION_BYTES:-10737418240}
+  RECORD_RETENTION_DAYS: ${RECORD_RETENTION_DAYS:-365}
+
 services:
   db:
     image: postgres:15
@@ -5,7 +25,7 @@ services:
     environment:
       POSTGRES_DB: ${DB_NAME:-dynatube}
       POSTGRES_USER: ${DB_USER:-postgres}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres123}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Configura DB_PASSWORD en .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -17,6 +37,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: always
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
     volumes:
       - redis_data:/data
     healthcheck:
@@ -29,19 +50,9 @@ services:
     build: .
     restart: always
     environment:
-      DB_HOST: db
-      DB_PORT: "5432"
-      DB_NAME: ${DB_NAME:-dynatube}
-      DB_USER: ${DB_USER:-postgres}
-      DB_PASSWORD: ${DB_PASSWORD:-postgres123}
-      REDIS_URL: redis://redis:6379/0
-      REDIS_CACHE_URL: redis://redis:6379/1
+      <<: *app-environment
       USE_X_ACCEL_REDIRECT: "true"
-      SECRET_KEY: ${SECRET_KEY:-dynatube-django-secret-production-key}
-      DEBUG: "false"
-      CSRF_TRUSTED_ORIGINS: "http://localhost,http://localhost:8000,http://127.0.0.1,http://127.0.0.1:8000"
-      DOWNLOADS_DIR: /app/downloads
-      TEMP_DIR: /app/temp
+      DYNATUBE_ADMIN_PASSWORD: ${DYNATUBE_ADMIN_PASSWORD:-}
     depends_on:
       db:
         condition: service_healthy
@@ -51,28 +62,47 @@ services:
       - shared_downloads:/app/downloads
       - static_data:/app/staticfiles
       - temp_data:/app/temp
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/config', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
 
   celery_worker:
     build: .
     restart: always
     entrypoint: []
-    command: celery -A dynatube_django worker -l INFO -c 2
-    environment:
-      C_FORCE_ROOT: "true"
-      DB_HOST: db
-      DB_PORT: "5432"
-      DB_NAME: ${DB_NAME:-dynatube}
-      DB_USER: ${DB_USER:-postgres}
-      DB_PASSWORD: ${DB_PASSWORD:-postgres123}
-      REDIS_URL: redis://redis:6379/0
-      REDIS_CACHE_URL: redis://redis:6379/1
-      SECRET_KEY: ${SECRET_KEY:-dynatube-django-secret-production-key}
-      DOWNLOADS_DIR: /app/downloads
-      TEMP_DIR: /app/temp
+    command: celery -A dynatube_django worker -Q downloads -l INFO -c 2
+    environment: *app-environment
     depends_on:
-      db:
+      web:
         condition: service_healthy
-      redis:
+    volumes:
+      - shared_downloads:/app/downloads
+      - temp_data:/app/temp
+
+  celery_scheduler:
+    build: .
+    restart: always
+    entrypoint: []
+    command: celery -A dynatube_django worker -Q maintenance -l INFO -c 1
+    environment: *app-environment
+    depends_on:
+      web:
+        condition: service_healthy
+    volumes:
+      - shared_downloads:/app/downloads
+      - temp_data:/app/temp
+
+  celery_beat:
+    build: .
+    restart: always
+    entrypoint: []
+    command: celery -A dynatube_django beat -l INFO --schedule /app/temp/celerybeat-schedule
+    environment: *app-environment
+    depends_on:
+      web:
         condition: service_healthy
     volumes:
       - shared_downloads:/app/downloads
@@ -89,7 +119,8 @@ services:
       - static_data:/app/staticfiles:ro
       - shared_downloads:/app/downloads:ro
     depends_on:
-      - web
+      web:
+        condition: service_healthy
 
 volumes:
   postgres_data:

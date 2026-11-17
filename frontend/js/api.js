@@ -40,7 +40,7 @@ class DynatubeAPI {
      */
     async searchVideos(query, startIndex = 0, signal) {
         try {
-            const response = await fetch(`${this.baseURL}/api/search`, {
+            const response = await this.fetchWithAuth(`${this.baseURL}/api/search`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ query, start_index: startIndex }),
@@ -153,17 +153,22 @@ class DynatubeAPI {
                 });
 
                 xhr.addEventListener('load', () => {
-                    if (xhr.status === 200) {
-                        const blob = xhr.response;
-                        const url = window.URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = file.name.replace(/\.[^/.]+$/, '') + '.mp3';
-                        document.body.appendChild(a);
-                        a.click();
-                        document.body.removeChild(a);
-                        window.URL.revokeObjectURL(url);
-                        resolve({ success: true });
+                    if (xhr.status === 202) {
+                        xhr.response.text().then(text => JSON.parse(text)).then(async task => {
+                            const deadline = Date.now() + 65 * 60 * 1000;
+                            while (Date.now() < deadline) {
+                                const state = await this.getTaskStatus(task.task_id);
+                                if (state.status === 'completed') {
+                                    this.downloadFile(state.file_url);
+                                    return { success: true };
+                                }
+                                if (['error', 'cancelled', 'expired'].includes(state.status)) {
+                                    throw new Error(state.error || 'La conversión no terminó');
+                                }
+                                await new Promise(r => setTimeout(r, 3000));
+                            }
+                            throw new Error('La conversión sigue pendiente. Consulta la cola de descargas.');
+                        }).then(resolve, reject);
                     } else {
                         xhr.response?.text().then(text => {
                             try { reject(new Error(JSON.parse(text).error || `Error ${xhr.status}`)); }
@@ -178,12 +183,19 @@ class DynatubeAPI {
 
                 xhr.responseType = 'blob';
                 xhr.open('POST', `${this.baseURL}/api/convert`);
-                xhr.send(formData);
+                this.prepareUpload(xhr, formData).catch(reject);
             });
         } catch (error) {
             console.error('Error en conversión:', error);
             throw error;
         }
+    }
+
+    async prepareUpload(xhr, formData) {
+        await this.getTasks();
+        const headers = await authManager.csrfHeaders();
+        xhr.setRequestHeader('X-CSRFToken', headers['X-CSRFToken']);
+        xhr.send(formData);
     }
 
     /**

@@ -13,8 +13,10 @@ from django.contrib.auth import get_user_model
 from dynatube_app.models import AppSettings
 import os
 User = get_user_model()
-admin_pass = os.getenv('DYNATUBE_ADMIN_PASSWORD', 'admin1234')
-if not User.objects.filter(username='admin').exists():
+admin_pass = os.getenv('DYNATUBE_ADMIN_PASSWORD', '')
+if admin_pass and not User.objects.filter(username='admin').exists():
+    from django.contrib.auth.password_validation import validate_password
+    validate_password(admin_pass)
     User.objects.create_superuser('admin', 'admin@dynatube.local', admin_pass)
     print('Usuario admin creado.')
 AppSettings.get_settings()

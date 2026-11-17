@@ -6,7 +6,7 @@ class DynatubeApp {
   constructor() {
     this.currentPage = 'search';
     this.downloadQueue = new Map();   // taskId → { id, titulo, tipo, status, progress, paused }
-    this.pollingIntervals = new Map();  // taskId → intervalId
+    this.pollingIntervals = new Map();  // Tasks followed by the shared polling timer.
     this.isSearching = false;
     this.currentSearchQuery = '';
     this.currentSearchIndex = 0;
@@ -326,7 +326,7 @@ class DynatubeApp {
         if (document.getElementById('adminLiveToggle')?.checked) {
           this.refreshAdminLiveTick().catch(() => {});
         }
-      }, 3000);
+      }, 15000);
     }
   }
 
@@ -517,7 +517,8 @@ class DynatubeApp {
     try {
       const tasks = await api.getTasks();
       if (requestId !== this.queueRestoreRequest) return;
-      this.pollingIntervals.forEach(clearInterval);
+      clearInterval(this.queuePollTimer);
+      this.queuePollTimer = null;
       this.pollingIntervals.clear();
       this.downloadQueue.clear();
       document.getElementById('queueList').replaceChildren();
@@ -614,8 +615,11 @@ class DynatubeApp {
   }
 
   stopPolling(taskId) {
-    clearInterval(this.pollingIntervals.get(taskId));
     this.pollingIntervals.delete(taskId);
+    if (!this.pollingIntervals.size) {
+      clearInterval(this.queuePollTimer);
+      this.queuePollTimer = null;
+    }
   }
 
   async handleTaskAction(taskId, action) {
@@ -647,36 +651,35 @@ class DynatubeApp {
   }
 
   startPolling(taskId) {
-    if (this.pollingIntervals.has(taskId)) return;
-    let pending = false;
-    const interval = setInterval(async () => {
-      if (pending) return;
-      pending = true;
+    this.pollingIntervals.set(taskId, true);
+    if (this.queuePollTimer) return;
+    this.queuePollTimer = setInterval(async () => {
+      if (this.queuePollPending || Date.now() < (this.queuePollRetryAt || 0)) return;
+      this.queuePollPending = true;
+      const generation = this.queueRestoreRequest;
+      const tracked = new Set(this.pollingIntervals.keys());
       try {
-        const task = await api.getTaskStatus(taskId);
-        if (this.pollingIntervals.get(taskId) !== interval) return;
-        if (task.status === 'cancelled') {
-          sessionStorage.removeItem(`dynatube:auto-save:${taskId}`);
-          this.removeTask(taskId);
-          return;
+        const tasks = await api.getTasks();
+        if (generation !== this.queueRestoreRequest) return;
+        const byId = new Map(tasks.map(t => [t.id, t]));
+        for (const id of tracked) {
+          const task = byId.get(id);
+          if (!task) { this.removeTask(id); continue; }
+          this.trackTask(task);
+          if (['completed', 'error', 'paused', 'expired'].includes(task.status)) this.stopPolling(id);
         }
-        this.trackTask(task);
-        if (['completed', 'error', 'paused', 'expired'].includes(task.status)) this.stopPolling(taskId);
+        this.queuePollFailures = 0;
       } catch (error) {
-        if (this.pollingIntervals.get(taskId) === interval) {
-          const retry = !error.status || error.status >= 500 || error.status === 429;
-          const label = document.querySelector(`[data-task-id="${taskId}"] .queue-item-status`);
-          if (label) label.textContent = retry ? 'Reconectando…' : error.message;
-          if (!retry) {
-            this.stopPolling(taskId);
-            this.showToast(error.message, 'error');
-          }
+        this.queuePollFailures = (this.queuePollFailures || 0) + 1;
+        this.queuePollRetryAt = Date.now() + Math.min(30000, 2000 * 2 ** this.queuePollFailures);
+        if (error.status && error.status < 500 && error.status !== 429) {
+          clearInterval(this.queuePollTimer);
+          this.queuePollTimer = null;
+          this.pollingIntervals.clear();
+          this.showToast(error.message, 'error');
         }
-      } finally {
-        pending = false;
-      }
-    }, 2000);
-    this.pollingIntervals.set(taskId, interval);
+      } finally { this.queuePollPending = false; }
+    }, 3000);
   }
 
   renderTask(task) {
@@ -972,6 +975,7 @@ class DynatubeApp {
       allow_registration: fields.allow_registration ? fields.allow_registration.checked : true,
       max_job_size_mb: fields.max_job_size_mb ? (isNaN(fields.max_job_size_mb.valueAsNumber) ? 0 : fields.max_job_size_mb.valueAsNumber) : 10240,
       max_user_quota_mb: fields.max_user_quota_mb ? (isNaN(fields.max_user_quota_mb.valueAsNumber) ? 0 : fields.max_user_quota_mb.valueAsNumber) : 51200,
+      max_total_storage_mb: fields.max_total_storage_mb ? (isNaN(fields.max_total_storage_mb.valueAsNumber) ? 0 : fields.max_total_storage_mb.valueAsNumber) : 102400,
       rate_limit_mbps: fields.rate_limit_mbps ? (isNaN(fields.rate_limit_mbps.valueAsNumber) ? 0 : fields.rate_limit_mbps.valueAsNumber) : 0,
       max_active_per_user: fields.max_active_per_user ? (isNaN(fields.max_active_per_user.valueAsNumber) ? 10 : fields.max_active_per_user.valueAsNumber) : 10,
       system_notice: fields.system_notice ? fields.system_notice.value.trim() : '',
@@ -1099,11 +1103,11 @@ class DynatubeApp {
     this.renderAdminTable('adminJobsTable', ['Tarea', 'Usuario', 'Estado', 'Progreso / Disco', 'Intentos', 'Detalle de Error', 'Acciones'], rows);
   }
 
-  async loadAdminStorage() {
+  async loadAdminStorage(offset = 0) {
     const container = document.getElementById('adminStorageTable');
     if (!container) return;
     try {
-      const { items } = await this.adminRequest('storage');
+      const { items, has_more } = await this.adminRequest(`storage?offset=${offset}`);
       const statusNames = {
         completed: 'Completada', downloading: 'Descargando', pending: 'En espera',
         paused: 'Pausada', error: 'Con error', cancelled: 'Cancelada',
@@ -1118,6 +1122,7 @@ class DynatubeApp {
         const delBtn = document.createElement('button');
         delBtn.className = 'btn-table btn-table-delete';
         delBtn.textContent = '🗑️ Eliminar carpeta';
+        delBtn.disabled = ['pending', 'downloading', 'pausing', 'paused', 'cancelling'].includes(item.job_status);
         delBtn.addEventListener('click', () => this.deleteStorageFolder(item.folder, item.title));
 
         const folderCode = document.createElement('code');
@@ -1130,12 +1135,24 @@ class DynatubeApp {
           folderCode,
           item.username,
           badge,
-          `${item.size_mb} MB (${item.files_count} arch.)`,
+          `${item.size_mb} MB`,
           new Date(item.updated_at).toLocaleString(),
           delBtn
         ];
       });
       this.renderAdminTable('adminStorageTable', ['Video / Carpeta', 'ID', 'Usuario', 'Estado en Disco', 'Tamaño', 'Modificado', 'Acción'], rows);
+      const navigation = document.createElement('div');
+      navigation.className = 'table-controls';
+      for (const [label, next, disabled] of [['Anterior', Math.max(0, offset - 100), offset === 0], ['Siguiente', offset + 100, !has_more]]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn-table';
+        button.textContent = label;
+        button.disabled = disabled;
+        button.addEventListener('click', () => this.loadAdminStorage(next));
+        navigation.append(button);
+      }
+      container.append(navigation);
     } catch (err) {
       container.textContent = `No se pudo leer el almacenamiento: ${err.message}`;
     }
@@ -1324,23 +1341,22 @@ class DynatubeApp {
     `;
   }
 
-  async loadAdminUsers() {
+  async loadAdminUsers(offset = 0, query = this.adminUserQuery || '') {
     const el = document.getElementById('adminUsersTable');
     if (!el) return;
     try {
-      const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/users`);
+      const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/users?offset=${offset}&q=${encodeURIComponent(query)}`);
+      if (!res.ok) throw new Error('No se pudieron cargar los usuarios');
+      this.adminUserOffset = offset;
+      this.adminUserQuery = query;
       this.allAdminUsers = await res.json();
       this.renderAdminUsersList(this.allAdminUsers);
     } catch { }
   }
 
   filterAdminUsersTable(query) {
-    if (!this.allAdminUsers) return;
-    const q = (query || '').toLowerCase().trim();
-    const filtered = !q ? this.allAdminUsers : this.allAdminUsers.filter(u =>
-      u.username.toLowerCase().includes(q) || (u.email || '').toLowerCase().includes(q)
-    );
-    this.renderAdminUsersList(filtered);
+    clearTimeout(this.adminUserSearchTimer);
+    this.adminUserSearchTimer = setTimeout(() => this.loadAdminUsers(0, (query || '').trim()), 300);
   }
 
   renderAdminUsersList(users) {
@@ -1373,6 +1389,13 @@ class DynatubeApp {
           `).join('')}
         </tbody>
       </table>
+      <div class="table-controls">
+        <button type="button" class="btn-table" ${!this.adminUserOffset ? 'disabled' : ''}
+          onclick="app.loadAdminUsers(Math.max(0, app.adminUserOffset - 100))">Anterior</button>
+        <span>Página ${Math.floor((this.adminUserOffset || 0) / 100) + 1}</span>
+        <button type="button" class="btn-table" ${users.length < 100 ? 'disabled' : ''}
+          onclick="app.loadAdminUsers(app.adminUserOffset + 100)">Siguiente</button>
+      </div>
     `;
   }
 

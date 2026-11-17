@@ -24,6 +24,17 @@ class AuthManager {
         return this.accessToken;
     }
 
+    async csrfHeaders() {
+        const read = () => document.cookie.split('; ').find(c => c.startsWith('csrftoken='))?.split('=').slice(1).join('=');
+        let token = read();
+        if (!token) {
+            const response = await fetch(`${this.API_BASE}/api/config`, { credentials: 'same-origin' });
+            const config = await response.json();
+            token = read() || config.csrf_token;
+        }
+        return { 'X-CSRFToken': decodeURIComponent(token || '') };
+    }
+
     getCurrentUser() {
         return this.currentUser;
     }
@@ -74,7 +85,7 @@ class AuthManager {
             const response = await fetch(`${this.API_BASE}/api/auth/login`, {
                 method: 'POST',
                 credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...await this.csrfHeaders() },
                 body: JSON.stringify({ username, password, remember_me: rememberMe })
             });
 
@@ -107,7 +118,7 @@ class AuthManager {
             const response = await fetch(`${this.API_BASE}/api/auth/register`, {
                 method: 'POST',
                 credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...await this.csrfHeaders() },
                 body: JSON.stringify({
                     username,
                     email,
@@ -142,7 +153,7 @@ class AuthManager {
      * Cerrar sesión nativa de Django (flush de django_session) + limpiar cliente
      */
     async logout() {
-        const headers = {};
+        const headers = await this.csrfHeaders();
         if (this.accessToken) headers['Authorization'] = `Bearer ${this.accessToken}`;
         try {
             await fetch(`${this.API_BASE}/api/auth/logout`, {
@@ -164,8 +175,7 @@ class AuthManager {
     async requestAccessToken() {
         const refreshToken = this.refreshToken;
         try {
-            const headers = { 'Content-Type': 'application/json' };
-            if (refreshToken) headers['Authorization'] = `Bearer ${refreshToken}`;
+            const headers = { 'Content-Type': 'application/json', ...await this.csrfHeaders() };
             const response = await fetch(`${this.API_BASE}/api/auth/refresh`, {
                 method: 'POST',
                 credentials: 'same-origin',
@@ -222,6 +232,9 @@ class AuthManager {
         options.credentials = 'same-origin';
         if (!options.headers) {
             options.headers = {};
+        }
+        if (!['GET', 'HEAD', 'OPTIONS'].includes((options.method || 'GET').toUpperCase())) {
+            Object.assign(options.headers, await this.csrfHeaders());
         }
 
         if (this.accessToken) {

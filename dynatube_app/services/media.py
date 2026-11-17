@@ -1,4 +1,6 @@
 import os
+import hashlib
+import json
 import re
 import threading
 import time
@@ -40,7 +42,9 @@ def youtube_url(value: str) -> str | None:
 class DistributedMetadataCache:
     """Uses Django's cache backend (Redis in production, LocMem in local)."""
     def get(self, key, load, ttl):
-        cache_key = f"yt_meta:{hash(key)}"
+        version = cache.get('yt_meta_version', 1)
+        digest = hashlib.sha256(json.dumps(key, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        cache_key = f"yt_meta:{version}:{digest}"
         try:
             cached_val = cache.get(cache_key)
             if cached_val is not None:
@@ -58,7 +62,7 @@ class DistributedMetadataCache:
 
     def clear(self):
         try:
-            cache.clear()
+            cache.set('yt_meta_version', time.time_ns(), timeout=None)
         except Exception:
             pass
 

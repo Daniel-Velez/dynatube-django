@@ -6,6 +6,13 @@ from django.utils import timezone
 User = get_user_model()
 
 
+class TokenSession(models.Model):
+    """Opaque JWT binding; tokens never contain a usable session cookie."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    session = models.OneToOneField('sessions.Session', on_delete=models.CASCADE)
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+
+
 class AppSettings(models.Model):
     parallel_jobs = models.IntegerField(default=2)
     queue_paused = models.BooleanField(default=False)
@@ -85,6 +92,11 @@ class DownloadJob(models.Model):
     priority_at = models.DateTimeField(null=True, blank=True, db_index=True)
     files_removed = models.BooleanField(default=False)
     dismissed = models.BooleanField(default=False)
+    source = models.CharField(max_length=10, default='youtube')
+    execution_token = models.UUIDField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    stored_bytes = models.BigIntegerField(default=0)
+    reserved_bytes = models.BigIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -94,6 +106,7 @@ class DownloadJob(models.Model):
             models.Index(fields=['status', 'created_at']),
             models.Index(fields=['user', 'guest_id', '-created_at']),
             models.Index(fields=['priority_at', 'created_at']),
+            models.Index(fields=['user', 'guest_id'], name='job_live_storage', condition=models.Q(files_removed=False)),
         ]
 
     def __str__(self):

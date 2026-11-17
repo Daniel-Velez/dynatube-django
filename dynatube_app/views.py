@@ -1,6 +1,4 @@
 import csv
-import json
-import os
 import platform
 import shutil
 import subprocess
@@ -21,23 +19,26 @@ from django.contrib.auth import (
 from django.contrib.auth.password_validation import validate_password
 from django.contrib.sessions.models import Session
 from django.core.cache import cache
+from django.middleware.csrf import get_token
+from .session_backend import SessionStore
 from django.core.exceptions import ValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
-from django.db import connection, models, transaction
+from django.db import models, transaction
 from django.db.models import Count, Q
-from django.http import FileResponse, Http404, HttpResponse, JsonResponse, StreamingHttpResponse
-import time
+from django.http import FileResponse, HttpResponse, JsonResponse
 from django.utils import timezone
-from django.views.decorators.csrf import csrf_exempt
+from django.utils.crypto import salted_hmac, constant_time_compare
 from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import AdminEvent, AppSettings, DownloadHistory, DownloadJob
+from .models import AdminEvent, AppSettings, DownloadHistory, DownloadJob, TokenSession
+from .services.jobs import enqueue_job, control_job, owner_filter, notify_queue, AdmissionError, purge_job
+from .authentication import token_user
 from .queue_worker import ACTIVE_STATUSES, get_downloads_dir, get_queue_worker
 from .services import diagnostics as diag_service
-from .services.converter import convert_local_file_to_mp3, sanitize_filename
+from .services.converter import sanitize_filename
 from .services.media import (
     extract_video_metadata,
     get_cookies_file_path,
@@ -65,6 +66,13 @@ def get_request_identity(request, create_guest=False):
     return user, guest_id
 
 
+def download_identity(request):
+    user, guest = get_request_identity(request)
+    identity = f"{user.id if user else ''}:{guest or ''}:{request.session.session_key or ''}"
+    # Tickets are signed, not encrypted: never expose the session cookie in a URL.
+    return salted_hmac('dynatube-file-session', identity, algorithm='sha256').hexdigest()
+
+
 def task_to_dict(task, request=None):
     data = {
         'id': str(task.id),
@@ -87,9 +95,8 @@ def task_to_dict(task, request=None):
         'updated_at': task.updated_at.isoformat(),
     }
     if task.status == 'completed' and not task.files_removed and request:
-        user, guest = get_request_identity(request)
-        identity_token = f"{user.id if user else ''}:{guest or ''}"
-        ticket = signer.sign(f"{task.id}:{identity_token}")
+        request.session.save() if not request.session.session_key else None
+        ticket = signer.sign(f"{task.id}:{download_identity(request)}")
         data['file_url'] = f"/api/download/{task.id}?ticket={ticket}"
     return data
 
@@ -98,10 +105,7 @@ def task_to_dict(task, request=None):
 # AUTHENTICATION VIEWS (Native Django Auth + Sessions + JWT)
 # -------------------------------------------------------------
 def _get_client_ip(request) -> str:
-    xff = request.META.get('HTTP_X_FORWARDED_FOR')
-    if xff:
-        return xff.split(',')[0].strip()
-    return request.META.get('REMOTE_ADDR') or '127.0.0.1'
+    return request.META.get('HTTP_X_REAL_IP') or request.META.get('REMOTE_ADDR') or '127.0.0.1'
 
 
 def _bind_django_session(request, user, remember_me: bool = True):
@@ -120,6 +124,7 @@ def _bind_django_session(request, user, remember_me: bool = True):
     request.session['user_agent'] = (request.META.get('HTTP_USER_AGENT') or 'Navegador Web')[:160]
     request.session['username'] = user.username
     request.session['created_at'] = timezone.now().isoformat()
+    request.session.save()
 
     if prev_guest_id:
         DownloadJob.objects.filter(guest_id=prev_guest_id, user__isnull=True).update(
@@ -138,11 +143,23 @@ def _serialize_user(user) -> dict:
     }
 
 
+def issue_refresh(request, user, existing_binding=False):
+    if existing_binding and request.auth and request.auth.get('session_id'):
+        binding = TokenSession.objects.get(pk=request.auth['session_id'], user=user)
+    else:
+        binding, _ = TokenSession.objects.get_or_create(session_id=request.session.session_key,
+                                                       defaults={'user': user})
+    refresh = RefreshToken.for_user(user)
+    refresh['session_id'] = str(binding.pk)
+    return refresh
+
+
 @api_view(['GET'])
 @permission_classes([permissions.AllowAny])
 def public_config_view(request):
     app_settings = AppSettings.get_settings()
     return Response({
+        'csrf_token': get_token(request),
         'system_notice': app_settings.system_notice,
         'allow_registration': app_settings.allow_registration,
         'guest_downloads': app_settings.guest_downloads,
@@ -189,7 +206,7 @@ def auth_register(request):
         first_name=full_name,
     )
     _bind_django_session(request, user, remember_me=True)
-    refresh = RefreshToken.for_user(user)
+    refresh = issue_refresh(request, user)
     return Response({
         'success': True,
         'access_token': str(refresh.access_token),
@@ -240,7 +257,7 @@ def auth_login(request):
 
     # Native Django session login()
     _bind_django_session(request, user, remember_me=remember_me)
-    refresh = RefreshToken.for_user(user)
+    refresh = issue_refresh(request, user)
 
     return Response({
         'access_token': str(refresh.access_token),
@@ -287,24 +304,24 @@ def auth_change_password(request):
 @api_view(['POST'])
 @permission_classes([permissions.AllowAny])
 def auth_refresh(request):
-    # Si ya tiene sesión nativa de Django activa, emitir nuevo token directamente
     if request.user and request.user.is_authenticated:
-        refresh = RefreshToken.for_user(request.user)
+        refresh = issue_refresh(request, request.user, existing_binding=True)
         return Response({'access_token': str(refresh.access_token), 'user': _serialize_user(request.user)})
-
-    refresh_token = request.data.get('refresh_token') or request.META.get('HTTP_AUTHORIZATION', '').replace('Bearer ', '')
-    if not refresh_token:
-        return Response({'error': 'Token de refresco requerido'}, status=status.HTTP_400_BAD_REQUEST)
     try:
-        refresh = RefreshToken(refresh_token)
-        return Response({'access_token': str(refresh.access_token)})
+        refresh = RefreshToken(request.data.get('refresh_token') or '')
+        user = token_user(refresh)
+        return Response({'access_token': str(refresh.access_token), 'user': _serialize_user(user)})
     except Exception:
-        return Response({'error': 'Sesión expirada, vuelve a iniciar sesión'}, status=status.HTTP_401_UNAUTHORIZED)
+        return Response({'error': 'Sesión expirada, vuelve a iniciar sesión'}, status=401)
 
 
 @api_view(['POST'])
 @permission_classes([permissions.AllowAny])
 def auth_logout(request):
+    if request.auth and request.auth.get('session_id'):
+        binding = TokenSession.objects.filter(pk=request.auth['session_id']).first()
+        if binding:
+            SessionStore(session_key=binding.session_id).delete()
     logout(request)
     return Response({'success': True})
 
@@ -381,49 +398,12 @@ def start_download_view(request):
     if not url or tipo not in ('audio', 'video') or not isinstance(titulo, str) or len(titulo) > 300:
         return Response({'error': 'Enlace, título o tipo de descarga inválido'}, status=status.HTTP_400_BAD_REQUEST)
 
+    if format_id is not None and (not isinstance(format_id, str) or len(format_id) > 50 or not format_id.replace('-', '').isalnum()):
+        return Response({'error': 'Formato inválido'}, status=400)
     user, guest_id = get_request_identity(request, create_guest=True)
-    app_settings = AppSettings.get_settings()
-
-    if not user and not app_settings.guest_downloads:
-        return Response({'error': 'Las descargas de invitados están desactivadas'}, status=status.HTTP_403_FORBIDDEN)
-
-    is_admin = bool(user and (user.is_staff or user.is_superuser))
-
-    # Check quotas
-    if not user:
-        guest_count = DownloadJob.objects.filter(user__isnull=True, status__in=ACTIVE_STATUSES).count()
-        if guest_count >= 20:
-            return Response({'error': 'La cola de invitados está llena. Intenta más tarde'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
-
-    if not is_admin:
-        max_per_user = max(1, int(app_settings.max_active_per_user or 10))
-        user_clause = {'user': user} if user else {'guest_id': guest_id, 'user__isnull': True}
-        owner_active_count = DownloadJob.objects.filter(status__in=ACTIVE_STATUSES, **user_clause).count()
-        if owner_active_count >= max_per_user:
-            return Response({'error': f'Ya tienes {max_per_user} tareas activas en la cola'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
-
-    global_active = DownloadJob.objects.filter(status__in=ACTIVE_STATUSES).count()
-    if global_active >= 100:
-        return Response({'error': 'La cola global está llena. Intenta más tarde'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
-
-    job = DownloadJob.objects.create(
-        user=user,
-        guest_id=guest_id if not user else None,
-        url=url,
-        tipo=tipo,
-        format_id=format_id,
-        titulo=titulo or 'Video',
-        status='pending',
-    )
-    # Dispatch via Celery if available, otherwise trigger local worker
-    if 'test' not in sys.argv:
-        try:
-            from .tasks import execute_download_task
-            execute_download_task.delay(str(job.id))
-        except Exception:
-            get_queue_worker().start()
-
-    return Response({'task_id': str(job.id), 'status': 'pending'}, status=status.HTTP_202_ACCEPTED)
+    job = enqueue_job(user=user, guest_id=guest_id, url=url, tipo=tipo,
+                      format_id=format_id, titulo=titulo or 'Video')
+    return Response({'task_id': str(job.id), 'status': job.status}, status=202)
 
 
 @api_view(['GET'])
@@ -462,65 +442,18 @@ def dismiss_completed_tasks_view(request):
 @permission_classes([permissions.AllowAny])
 def task_detail_view(request, task_id):
     user, guest_id = get_request_identity(request)
-    job = DownloadJob.objects.filter(id=task_id).first()
+    job = DownloadJob.objects.filter(pk=task_id).first()
     if not job:
-        return Response({'error': 'Tarea no encontrada'}, status=status.HTTP_404_NOT_FOUND)
-
-    # Permission check (must be owner or staff)
-    is_admin = user and (user.is_staff or user.is_superuser)
-    is_owner = (user and job.user == user) or (not job.user and job.guest_id == guest_id)
-    if not is_owner and not is_admin:
-        return Response({'error': 'No autorizado para ver esta tarea'}, status=status.HTTP_403_FORBIDDEN)
-
+        return Response({'error': 'Tarea no encontrada'}, status=404)
+    admin = bool(user and (user.is_staff or user.is_superuser))
+    if not admin and not DownloadJob.objects.filter(pk=task_id, **owner_filter(user, guest_id)).exists():
+        return Response({'error': 'No autorizado'}, status=403)
     if request.method == 'GET':
         return Response(task_to_dict(job, request))
-
     action = 'cancel' if request.method == 'DELETE' else request.data.get('action')
-    if action not in ('pause', 'resume', 'cancel', 'retry', 'prioritize', 'normal_priority'):
-        return Response({'error': 'Acción inválida'}, status=status.HTTP_400_BAD_REQUEST)
-
-    if action in ('prioritize', 'normal_priority'):
-        if job.status != 'pending':
-            return Response({'error': 'Solo puedes cambiar prioridad de tareas en espera'}, status=status.HTTP_409_CONFLICT)
-        job.priority_at = timezone.now() if action == 'prioritize' else None
-        job.save(update_fields=['priority_at', 'updated_at'])
-        return Response({'task_id': str(job.id), 'status': job.status, 'priority_at': job.priority_at})
-
-    if action == 'retry' and job.status in ('error', 'cancelled', 'expired'):
-        target_user = user or job.user
-        new_job = DownloadJob.objects.create(
-            user=target_user,
-            guest_id=job.guest_id if not target_user else None,
-            url=job.url,
-            tipo=job.tipo,
-            format_id=job.format_id,
-            titulo=job.titulo,
-            status='pending',
-        )
-        if 'test' not in sys.argv:
-            try:
-                from .tasks import execute_download_task
-                execute_download_task.delay(str(new_job.id))
-            except Exception:
-                get_queue_worker().start()
-        return Response({'task_id': str(new_job.id), 'status': 'pending'}, status=status.HTTP_202_ACCEPTED)
-
-    transitions = {
-        'pause': {'pending': 'paused', 'downloading': 'pausing'},
-        'resume': {'paused': 'pending'},
-        'cancel': {'pending': 'cancelled', 'paused': 'cancelled', 'pausing': 'cancelling', 'downloading': 'cancelling'},
-    }
-    next_status = transitions.get(action, {}).get(job.status)
-    if not next_status:
-        return Response({'error': 'Acción no permitida para el estado actual'}, status=status.HTTP_409_CONFLICT)
-
-    job.status = next_status
-    job.save(update_fields=['status', 'updated_at'])
-
-    if next_status == 'cancelled':
-        shutil.rmtree(get_downloads_dir() / str(job.id), ignore_errors=True)
-
-    return Response({'task_id': str(job.id), 'status': next_status})
+    result = control_job(task_id, action)
+    return Response({'task_id': str(result.pk), 'status': result.status, 'priority_at': result.priority_at},
+                    status=202 if action == 'retry' else 200)
 
 
 def download_file_view(request, task_id):
@@ -537,15 +470,16 @@ def download_file_view(request, task_id):
     if not job:
         return JsonResponse({'error': 'Archivo no disponible'}, status=404)
 
+    user, guest = get_request_identity(request)
+    admin = bool(user and (user.is_staff or user.is_superuser))
+    if not constant_time_compare(token, download_identity(request)) or (not admin and not DownloadJob.objects.filter(pk=task_id, **owner_filter(user, guest)).exists()):
+        return JsonResponse({'error': 'No autorizado'}, status=403)
+    if job.files_removed:
+        return JsonResponse({'error': 'Archivo expirado'}, status=404)
     ext = 'mp3' if job.tipo == 'audio' else 'mp4'
     file_path = get_downloads_dir() / str(task_id) / f'media.{ext}'
     if not file_path.is_file():
-        # Fallback check any file in folder
-        candidates = list((get_downloads_dir() / str(task_id)).glob('*.*'))
-        if candidates:
-            file_path = candidates[0]
-        else:
-            return JsonResponse({'error': 'El archivo físico ya no está en el servidor'}, status=404)
+        return JsonResponse({'error': 'El archivo físico ya no está en el servidor'}, status=404)
 
     clean_name = sanitize_filename(job.titulo)
     if getattr(settings, 'USE_X_ACCEL_REDIRECT', False):
@@ -560,25 +494,7 @@ def download_file_view(request, task_id):
 
 
 def task_stream_view(request):
-    """Server-Sent Events (SSE) endpoint to stream live task updates to the browser."""
-    def event_stream():
-        user, guest_id = get_request_identity(request)
-        for _ in range(60):  # Stream for up to 60 seconds per HTTP connection
-            if user:
-                tasks = DownloadJob.objects.filter(user=user, dismissed=False).exclude(status__in=['expired', 'cancelled'])
-            elif guest_id:
-                tasks = DownloadJob.objects.filter(guest_id=guest_id, user__isnull=True, dismissed=False).exclude(status__in=['expired', 'cancelled'])
-            else:
-                # Direct browser visit without session cookie (monitoring): stream active tasks
-                tasks = DownloadJob.objects.filter(dismissed=False).exclude(status__in=['expired', 'cancelled'])
-            payload = [task_to_dict(t, request) for t in tasks.order_by('-created_at')[:20]]
-            yield f"data: {json.dumps(payload)}\n\n"
-            time.sleep(1)
-
-    response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
-    response['Cache-Control'] = 'no-cache'
-    response['X-Accel-Buffering'] = 'no'
-    return response
+    return JsonResponse({'error': 'Usa /api/tasks para consultar el estado'}, status=410)
 
 
 # -------------------------------------------------------------
@@ -587,19 +503,30 @@ def task_stream_view(request):
 @api_view(['POST'])
 @permission_classes([permissions.AllowAny])
 def convert_to_mp3_view(request):
-    files = request.FILES.getlist('file')
-    if not files or not files[0].name:
-        return Response({'error': 'Selecciona un archivo válido'}, status=status.HTTP_400_BAD_REQUEST)
-
-    uploaded_file = files[0]
-    out_path, err = convert_local_file_to_mp3(uploaded_file, TEMP_DIR)
-    if err:
-        return Response({'error': err}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
-
-    stem = Path(uploaded_file.name).stem
-    safe_name = sanitize_filename(stem)
-    response = FileResponse(open(out_path, 'rb'), as_attachment=True, filename=f"{safe_name}.mp3")
-    return response
+    upload = request.FILES.get('file')
+    if not upload or not upload.size:
+        return Response({'error': 'Selecciona un archivo válido'}, status=400)
+    user, guest = get_request_identity(request, create_guest=True)
+    job = enqueue_job(user=user, guest_id=guest, source='upload', tipo='audio',
+                      url='', titulo=Path(upload.name).stem[:300], status='paused', upload_bytes=upload.size)
+    root = get_downloads_dir() / str(job.pk)
+    try:
+        root.mkdir(parents=True)
+        with (root / 'input').open('wb') as destination:
+            written = 0
+            for chunk in upload.chunks():
+                written += len(chunk)
+                if written > upload.size or shutil.disk_usage(root).free < settings.DISK_SAFETY_BYTES:
+                    raise ValueError('No hay espacio suficiente para el archivo')
+                destination.write(chunk)
+        if written != upload.size:
+            raise ValueError('La carga del archivo quedó incompleta')
+        control_job(job.pk, 'resume')
+    except Exception:
+        shutil.rmtree(root, ignore_errors=True)
+        DownloadJob.objects.filter(pk=job.pk).update(status='error', stored_bytes=0, files_removed=True)
+        raise
+    return Response({'task_id': str(job.pk), 'status': 'pending'}, status=202)
 
 
 # -------------------------------------------------------------
@@ -660,16 +587,9 @@ def retry_history_view(request, history_id):
     if not url:
         return Response({'error': 'El historial no contiene una URL válida de YouTube'}, status=status.HTTP_400_BAD_REQUEST)
 
-    new_job = DownloadJob.objects.create(
-        user=request.user,
-        url=url,
-        tipo=history.type,
-        format_id=history.format,
-        titulo=history.title,
-        status='pending',
-    )
-    get_queue_worker().start()
-    return Response({'task_id': str(new_job.id), 'status': 'pending'}, status=status.HTTP_202_ACCEPTED)
+    new_job = enqueue_job(user=request.user, url=url, tipo=history.type,
+                          format_id=history.format, titulo=history.title)
+    return Response({'task_id': str(new_job.pk), 'status': 'pending'}, status=202)
 
 
 # -------------------------------------------------------------
@@ -680,38 +600,20 @@ def is_admin_user(user):
     return user.is_authenticated and (user.is_staff or user.is_superuser)
 
 
-def _dir_size_bytes(p: Path) -> int:
-    if not p.exists():
-        return 0
-    total = 0
-    for f in p.rglob('*'):
-        try:
-            if f.is_file():
-                total += f.stat().st_size
-        except (FileNotFoundError, PermissionError):
-            continue
-    return total
-
-
-def _has_incomplete_files(p: Path) -> bool:
-    if not p.exists():
-        return False
-    for f in p.iterdir():
-        if f.name.endswith(('.part', '.ytdl', '.temp', '.f1', '.f2')):
-            return True
-    return False
-
 
 @api_view(['GET'])
 def admin_stats_view(request):
     if not is_admin_user(request.user):
         return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
 
+    cached = cache.get('admin_stats_v2')
+    if cached is not None:
+        return Response(cached)
     downloads_dir = get_downloads_dir()
     mb = 1024 * 1024
 
-    dl_size = _dir_size_bytes(downloads_dir)
-    tmp_size = _dir_size_bytes(TEMP_DIR)
+    dl_size = DownloadJob.objects.filter(files_removed=False).aggregate(n=models.Sum('stored_bytes'))['n'] or 0
+    tmp_size = 0
     usage = shutil.disk_usage(downloads_dir)
     free_disk = usage.free
     total_disk = usage.total
@@ -730,22 +632,8 @@ def admin_stats_view(request):
     failed_jobs_qs = DownloadJob.objects.filter(status__in=['error', 'cancelled', 'expired'])
     failed_tasks_count = DownloadJob.objects.filter(status='error').count()
 
-    # Calculate disk space occupied by failed/cancelled/expired or orphan folders
-    all_jobs_map = {str(j.id): j.status for j in DownloadJob.objects.all()}
-    failed_bytes = tmp_size
+    failed_bytes = failed_jobs_qs.aggregate(n=models.Sum('stored_bytes'))['n'] or 0
     orphan_folders_count = 0
-    if downloads_dir.exists():
-        for folder in downloads_dir.iterdir():
-            if not folder.is_dir():
-                continue
-            st = all_jobs_map.get(folder.name)
-            if st is None:
-                orphan_folders_count += 1
-                failed_bytes += _dir_size_bytes(folder)
-            elif st in ('error', 'cancelled', 'expired'):
-                failed_bytes += _dir_size_bytes(folder)
-            elif st not in ('downloading', 'pausing', 'paused') and _has_incomplete_files(folder):
-                failed_bytes += _dir_size_bytes(folder)
 
     since_24h = timezone.now() - timezone.timedelta(hours=24)
     guest_jobs_24h = DownloadJob.objects.filter(user__isnull=True, created_at__gte=since_24h).count()
@@ -768,7 +656,7 @@ def admin_stats_view(request):
     status_counts = dict(DownloadJob.objects.values('status').annotate(total=Count('id')).values_list('status', 'total'))
     app_settings = AppSettings.get_settings()
 
-    return Response({
+    payload = {
         'users': {'total': total_users, 'active': active_users, 'admins': admin_users},
         'downloads': {
             'total': total_downloads,
@@ -799,7 +687,10 @@ def admin_stats_view(request):
         'status_counts': status_counts,
         'top_users': list(top_users),
         'downloads_by_day': downloads_by_day,
-    })
+    }
+    cache.set('admin_stats_v2', payload, timeout=15)
+    return Response(payload)
+
 
 
 @api_view(['GET', 'POST'])
@@ -834,7 +725,15 @@ def admin_users_view(request):
         AdminEvent.objects.create(actor=request.user, action='user_create', target=f'{username} (admin={is_admin})')
         return Response({'success': True, 'id': new_user.id, 'username': new_user.username}, status=status.HTTP_201_CREATED)
 
-    users = User.objects.annotate(download_count=Count('downloads')).order_by('-date_joined')
+    try:
+        offset = max(0, int(request.query_params.get('offset', 0)))
+    except (TypeError, ValueError):
+        return Response({'error': 'Paginación inválida'}, status=400)
+    users = User.objects.all()
+    query = request.query_params.get('q', '').strip()[:100]
+    if query:
+        users = users.filter(Q(username__icontains=query) | Q(email__icontains=query))
+    users = users.annotate(download_count=Count('downloads')).order_by('-date_joined', '-id')[offset:offset+100]
     result = []
     for u in users:
         result.append({
@@ -927,36 +826,18 @@ def admin_cleanup_view(request):
     if not is_admin_user(request.user):
         return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
 
-    downloads_dir = get_downloads_dir()
-    mb = 1024 * 1024
-    freed_bytes = 0
-    cleaned_count = 0
-
-    finished_jobs = DownloadJob.objects.filter(status__in=['completed', 'expired', 'cancelled'])
-    for job in finished_jobs:
-        folder = downloads_dir / str(job.id)
-        if folder.exists():
-            freed_bytes += _dir_size_bytes(folder)
-            shutil.rmtree(folder, ignore_errors=True)
-            cleaned_count += 1
-        if not job.files_removed:
-            job.files_removed = True
-            job.save(update_fields=['files_removed', 'updated_at'])
-
-    worker = get_queue_worker()
-    worker._run_cleanup(force=True)
-    freed_mb = round(freed_bytes / mb, 2)
-    AdminEvent.objects.create(
-        actor=request.user,
-        action='cleanup',
-        target=f'{cleaned_count} carpetas finalizadas · {freed_mb} MB liberados'
-    )
-    return Response({
-        'success': True,
-        'cleaned_count': cleaned_count,
-        'freed_mb': freed_mb,
-        'message': f'Limpieza completada: {cleaned_count} carpetas eliminadas ({freed_mb} MB liberados)'
-    })
+    freed = 0
+    cleaned = 0
+    for task_id in DownloadJob.objects.filter(status__in=['completed', 'expired', 'cancelled'], reserved_bytes=0, files_removed=False).values_list('pk', flat=True)[:1000]:
+        try:
+            freed += purge_job(task_id)
+            cleaned += 1
+        except (AdmissionError, OSError):
+            continue
+    AdminEvent.objects.create(actor=request.user, action='cleanup', target=f'{cleaned} carpetas; {freed} bytes')
+    return Response({'success': True, 'cleaned_count': cleaned, 'removed_folders': cleaned,
+                     'removed_jobs': 0, 'freed_mb': round(freed / 1048576, 2),
+                     'message': f'Se limpiaron {cleaned} carpetas'})
 
 
 @api_view(['POST'])
@@ -968,71 +849,18 @@ def admin_cleanup_failed_view(request):
     if not is_admin_user(request.user):
         return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
 
-    downloads_dir = get_downloads_dir()
-    mb = 1024 * 1024
-    freed_bytes = 0
-    removed_folders = 0
-
-    # 1. Limpiar archivos temporales de conversión
-    if TEMP_DIR.exists():
-        for item in TEMP_DIR.iterdir():
-            try:
-                if item.is_file():
-                    freed_bytes += item.stat().st_size
-                    item.unlink(missing_ok=True)
-                elif item.is_dir():
-                    freed_bytes += _dir_size_bytes(item)
-                    shutil.rmtree(item, ignore_errors=True)
-            except Exception:
-                pass
-
-    # 2. Mapa de todas las tareas actuales en base de datos
-    jobs_by_id = {str(j.id): j for j in DownloadJob.objects.all()}
-
-    # 3. Escanear carpetas físicas en downloads/
-    if downloads_dir.exists():
-        for folder in downloads_dir.iterdir():
-            if not folder.is_dir():
-                continue
-            job = jobs_by_id.get(folder.name)
-            should_delete = False
-            if job is None:
-                # Carpeta huérfana sin tarea en la BD
-                should_delete = True
-            elif job.status in ('error', 'cancelled', 'expired'):
-                # Tarea fallida, cancelada o expirada
-                should_delete = True
-            elif job.status not in ('downloading', 'pausing', 'paused') and _has_incomplete_files(folder):
-                # Archivos incompletos (.part / .ytdl) que no están descargándose
-                should_delete = True
-
-            if should_delete:
-                freed_bytes += _dir_size_bytes(folder)
-                shutil.rmtree(folder, ignore_errors=True)
-                removed_folders += 1
-
-    # 4. Limpiar de la cola las tareas con error, canceladas o vencidas
-    delete_records = request.data.get('delete_records', True)
-    failed_qs = DownloadJob.objects.filter(status__in=['error', 'cancelled', 'expired'])
-    removed_jobs = failed_qs.count()
-    if delete_records:
-        failed_qs.delete()
-    else:
-        failed_qs.update(files_removed=True, updated_at=timezone.now())
-
-    freed_mb = round(freed_bytes / mb, 2)
-    AdminEvent.objects.create(
-        actor=request.user,
-        action='cleanup_failed',
-        target=f'{removed_jobs} tareas con error/canceladas · {removed_folders} carpetas · {freed_mb} MB liberados'
-    )
-    return Response({
-        'success': True,
-        'removed_folders': removed_folders,
-        'removed_jobs': removed_jobs,
-        'freed_mb': freed_mb,
-        'message': f'Se eliminaron {removed_jobs} tareas fallidas, {removed_folders} carpetas residuales y se liberaron {freed_mb} MB'
-    })
+    freed = 0
+    cleaned = 0
+    for task_id in DownloadJob.objects.filter(status__in=['error', 'cancelled', 'expired'], reserved_bytes=0, files_removed=False).values_list('pk', flat=True)[:1000]:
+        try:
+            freed += purge_job(task_id)
+            cleaned += 1
+        except (AdmissionError, OSError):
+            continue
+    AdminEvent.objects.create(actor=request.user, action='cleanup_failed', target=f'{cleaned} carpetas; {freed} bytes')
+    return Response({'success': True, 'cleaned_count': cleaned, 'removed_folders': cleaned,
+                     'removed_jobs': 0, 'freed_mb': round(freed / 1048576, 2),
+                     'message': f'Se limpiaron {cleaned} carpetas'})
 
 
 @api_view(['GET', 'DELETE'])
@@ -1045,48 +873,26 @@ def admin_storage_view(request, folder_name=None):
     mb = 1024 * 1024
 
     if request.method == 'DELETE':
-        if not folder_name or '/' in folder_name or '\\' in folder_name or '..' in folder_name:
-            return Response({'error': 'Nombre de carpeta inválido'}, status=status.HTTP_400_BAD_REQUEST)
-        target_dir = downloads_dir / folder_name
-        freed_bytes = 0
-        if target_dir.exists() and target_dir.is_dir():
-            freed_bytes = _dir_size_bytes(target_dir)
-            shutil.rmtree(target_dir, ignore_errors=True)
-        job = DownloadJob.objects.filter(id=folder_name).first()
-        if job:
-            if job.status in ('downloading', 'pending', 'paused', 'pausing'):
-                job.status = 'cancelled'
-            job.files_removed = True
-            job.save(update_fields=['status', 'files_removed', 'updated_at'])
-        freed_mb = round(freed_bytes / mb, 2)
-        AdminEvent.objects.create(actor=request.user, action='storage_delete', target=f'{folder_name} ({freed_mb} MB)')
-        return Response({'success': True, 'freed_mb': freed_mb, 'message': f'Carpeta eliminada ({freed_mb} MB liberados)'})
-
-    jobs_by_id = {str(j.id): j for j in DownloadJob.objects.select_related('user').all()}
-    items = []
-    if downloads_dir.exists():
-        for folder in downloads_dir.iterdir():
-            if not folder.is_dir():
-                continue
-            size_b = _dir_size_bytes(folder)
-            files = [f.name for f in folder.iterdir() if f.is_file()]
-            has_inc = _has_incomplete_files(folder)
-            job = jobs_by_id.get(folder.name)
-            items.append({
-                'folder': folder.name,
-                'size_mb': round(size_b / mb, 2),
-                'files_count': len(files),
-                'files': files[:5],
-                'has_incomplete': has_inc,
-                'job_status': job.status if job else 'orphan',
-                'title': job.titulo if job else 'Carpeta huérfana / Residual',
-                'username': (job.user.username if job.user else 'Invitado') if job else '—',
-                'error': job.error if job else None,
-                'updated_at': timezone.datetime.fromtimestamp(folder.stat().st_mtime, tz=timezone.get_current_timezone()).isoformat(),
-            })
-
-    items.sort(key=lambda x: x['size_mb'], reverse=True)
-    return Response({'items': items})
+        try:
+            task_id = uuid.UUID(folder_name)
+        except (ValueError, TypeError, AttributeError):
+            return Response({'error': 'Carpeta inválida'}, status=400)
+        if not DownloadJob.objects.filter(pk=task_id).exists():
+            return Response({'error': 'La limpieza periódica gestiona las carpetas huérfanas'}, status=409)
+        freed = purge_job(task_id)
+        AdminEvent.objects.create(actor=request.user, action='storage_delete', target=f'{task_id}; {freed} bytes')
+        return Response({'success': True, 'freed_mb': round(freed / mb, 2)})
+    try:
+        offset = max(0, int(request.query_params.get('offset', 0)))
+    except ValueError:
+        return Response({'error': 'Paginación inválida'}, status=400)
+    jobs = DownloadJob.objects.filter(files_removed=False).select_related('user').order_by('-stored_bytes', '-pk')[offset:offset+100]
+    items = [{'folder': str(j.pk), 'size_mb': round(j.stored_bytes / mb, 2),
+              'files_count': None, 'files': [], 'has_incomplete': j.status != 'completed',
+              'job_status': j.status, 'title': j.titulo,
+              'username': j.user.username if j.user else 'Invitado', 'error': j.error,
+              'updated_at': j.updated_at.isoformat()} for j in jobs]
+    return Response({'items': items, 'offset': offset, 'has_more': len(items) == 100})
 
 
 @api_view(['POST'])
@@ -1099,36 +905,30 @@ def admin_bulk_jobs_view(request):
     downloads_dir = get_downloads_dir()
 
     if action == 'retry_failed':
-        failed_jobs = list(DownloadJob.objects.filter(status='error'))
         retried = 0
-        for job in failed_jobs:
-            job.status = 'pending'
-            job.error = None
-            job.progress = 0
-            job.save(update_fields=['status', 'error', 'progress', 'updated_at'])
-            retried += 1
-            if 'test' not in sys.argv:
-                try:
-                    from .tasks import execute_download_task
-                    execute_download_task.delay(str(job.id))
-                except Exception:
-                    get_queue_worker().start()
-        AdminEvent.objects.create(actor=request.user, action='bulk_retry', target=f'{retried} tareas reintentadas')
-        return Response({'success': True, 'count': retried, 'message': f'{retried} tareas con error puestas en cola nuevamente'})
-
+        for task_id in DownloadJob.objects.filter(status='error').values_list('pk', flat=True)[:100]:
+            try:
+                control_job(task_id, 'retry')
+                retried += 1
+            except AdmissionError:
+                break
+        AdminEvent.objects.create(actor=request.user, action='bulk_retry', target=str(retried))
+        return Response({'success': True, 'count': retried})
     elif action == 'cancel_active':
-        active_jobs = list(DownloadJob.objects.filter(status__in=['pending', 'downloading', 'paused', 'pausing']))
-        for job in active_jobs:
-            job.status = 'cancelled'
-            job.save(update_fields=['status', 'updated_at'])
-            shutil.rmtree(downloads_dir / str(job.id), ignore_errors=True)
-        AdminEvent.objects.create(actor=request.user, action='bulk_cancel', target=f'{len(active_jobs)} tareas canceladas')
-        return Response({'success': True, 'count': len(active_jobs), 'message': f'{len(active_jobs)} tareas activas fueron canceladas'})
-
+        count = 0
+        for task_id in DownloadJob.objects.filter(status__in=['pending', 'downloading', 'paused', 'pausing']).values_list('pk', flat=True)[:100]:
+            try:
+                control_job(task_id, 'cancel')
+                count += 1
+            except AdmissionError:
+                pass
+        AdminEvent.objects.create(actor=request.user, action='bulk_cancel', target=str(count))
+        return Response({'success': True, 'count': count})
     elif action == 'toggle_pause_queue':
         app_settings = AppSettings.get_settings()
         app_settings.queue_paused = not app_settings.queue_paused
         app_settings.save(update_fields=['queue_paused'])
+        transaction.on_commit(notify_queue)
         state_str = 'pausada' if app_settings.queue_paused else 'reanudada'
         AdminEvent.objects.create(actor=request.user, action='settings_update', target=f'Cola {state_str}')
         return Response({'success': True, 'queue_paused': app_settings.queue_paused, 'message': f'Cola global {state_str}'})
@@ -1147,21 +947,17 @@ def admin_sessions_view(request):
 
     current_key = request.session.session_key
     active_sessions = Session.objects.filter(expire_date__gt=timezone.now()).order_by('-expire_date')[:100]
-    users_map = {str(u.id): u for u in User.objects.all()}
+    decoded_sessions = [(sess, sess.get_decoded()) for sess in active_sessions]
+    user_ids = {data.get('_auth_user_id') for _, data in decoded_sessions if str(data.get('_auth_user_id', '')).isdigit()}
+    users_map = {str(u.id): u for u in User.objects.filter(pk__in=user_ids)}
 
     result = []
-    seen_users = set()
-    for sess in active_sessions:
-        try:
-            decoded = sess.get_decoded()
-        except Exception:
-            continue
+    for sess, decoded in decoded_sessions:
         uid = str(decoded.get('_auth_user_id') or '')
         if not uid:
             continue
         user_obj = users_map.get(uid)
         uname = decoded.get('username') or (user_obj.username if user_obj else f'Usuario #{uid}')
-        seen_users.add(uid)
         result.append({
             'id': sess.session_key,
             'session_key': sess.session_key,
@@ -1174,23 +970,6 @@ def admin_sessions_view(request):
             'expires_at': sess.expire_date.isoformat(),
             'is_current': sess.session_key == current_key,
         })
-
-    # Fallback: include recently logged-in users via JWT if they don't have a DB session row yet
-    recent_users = User.objects.filter(is_active=True).exclude(last_login__isnull=True).order_by('-last_login')[:25]
-    for u in recent_users:
-        if str(u.id) not in seen_users:
-            result.append({
-                'id': f'user-{u.id}',
-                'session_key': f'user-{u.id}',
-                'short_key': f'jwt-#{u.id}',
-                'user_id': u.id,
-                'username': u.username,
-                'ip_address': 'Token JWT / Web',
-                'user_agent': 'Cliente Web',
-                'created_at': u.last_login.isoformat(),
-                'expires_at': (u.last_login + timezone.timedelta(days=14)).isoformat(),
-                'is_current': u.id == request.user.id,
-            })
 
     return Response(result)
 
@@ -1207,11 +986,11 @@ def admin_revoke_session_view(request, session_id):
         for s in Session.objects.filter(expire_date__gt=timezone.now()):
             try:
                 if str(s.get_decoded().get('_auth_user_id')) == uid:
-                    s.delete()
+                    SessionStore(session_key=s.session_key).delete()
             except Exception:
                 pass
     else:
-        Session.objects.filter(session_key=session_key).delete()
+        SessionStore(session_key=session_key).delete()
 
     AdminEvent.objects.create(actor=request.user, action='session_revoke', target=str(session_key)[:18])
     return Response({'success': True, 'message': 'Sesión revocada del servidor'})
@@ -1228,7 +1007,8 @@ def admin_revoke_all_sessions_view(request):
     if current_key:
         qs = qs.exclude(session_key=current_key)
     count = qs.count()
-    qs.delete()
+    for key in qs.values_list('session_key', flat=True).iterator():
+        SessionStore(session_key=key).delete()
     AdminEvent.objects.create(actor=request.user, action='session_revoke', target=f'Todas las sesiones ({count} cerradas)')
     return Response({'success': True, 'revoked': count, 'message': f'Se cerraron {count} sesiones activas en el servidor'})
 
@@ -1261,6 +1041,7 @@ def admin_settings_view(request):
         app_settings.system_notice = data['system_notice'].strip()[:280]
 
     app_settings.save()
+    transaction.on_commit(notify_queue)
     if 'cache_seconds' in data:
         metadata_cache.clear()
     AdminEvent.objects.create(actor=request.user, action='settings_update', target=str(data)[:200])
@@ -1308,7 +1089,7 @@ def admin_jobs_view(request):
         d = task_to_dict(j, request)
         d['username'] = j.user.username if j.user else 'Invitado'
         folder = downloads_dir / str(j.id)
-        d['disk_mb'] = round(_dir_size_bytes(folder) / mb, 2) if folder.exists() else 0
+        d['disk_mb'] = round(j.stored_bytes / mb, 2)
         job_list.append(d)
 
     return Response({'jobs': job_list, 'counts': counts})
@@ -1319,56 +1100,21 @@ def admin_control_job_view(request, task_id, action):
     if not is_admin_user(request.user):
         return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
 
-    job = DownloadJob.objects.filter(id=task_id).first()
+    job = DownloadJob.objects.filter(pk=task_id).first()
     if not job:
-        return Response({'error': 'Tarea no encontrada'}, status=status.HTTP_404_NOT_FOUND)
-
-    if action in ('prioritize', 'normal_priority'):
-        job.priority_at = timezone.now() if action == 'prioritize' else None
-        job.save(update_fields=['priority_at', 'updated_at'])
-        AdminEvent.objects.create(actor=request.user, action=f'task_{action}', target=str(task_id))
-        return Response({'task_id': str(job.id), 'status': job.status, 'priority_at': job.priority_at})
-
+        return Response({'error': 'Tarea no encontrada'}, status=404)
     if action == 'delete':
-        shutil.rmtree(get_downloads_dir() / str(job.id), ignore_errors=True)
-        title = job.titulo
+        if job.status in ACTIVE_STATUSES:
+            return Response({'error': 'Cancela la tarea y espera a que termine antes de eliminarla'}, status=409)
+        if job.reserved_bytes:
+            return Response({'error': 'Espera a que se limpie la ejecución anterior'}, status=409)
+        shutil.rmtree(get_downloads_dir() / str(job.pk), ignore_errors=True)
         job.delete()
-        AdminEvent.objects.create(actor=request.user, action='task_delete', target=f'{title} ({task_id})')
-        return Response({'success': True, 'deleted': str(task_id)})
-
-    transitions = {
-        'pause': {'pending': 'paused', 'downloading': 'pausing'},
-        'resume': {'paused': 'pending'},
-        'cancel': {'pending': 'cancelled', 'paused': 'cancelled', 'pausing': 'cancelling', 'downloading': 'cancelling'},
-    }
-    if action in transitions:
-        next_status = transitions[action].get(job.status)
-        if next_status:
-            job.status = next_status
-            job.save(update_fields=['status', 'updated_at'])
-            if next_status == 'cancelled':
-                shutil.rmtree(get_downloads_dir() / str(job.id), ignore_errors=True)
-            AdminEvent.objects.create(actor=request.user, action=f'task_{action}', target=str(task_id))
-            return Response({'task_id': str(job.id), 'status': next_status})
-    elif action == 'retry':
-        shutil.rmtree(get_downloads_dir() / str(job.id), ignore_errors=True)
-        job.status = 'pending'
-        job.progress = 0
-        job.error = None
-        job.user = job.user or request.user
-        if job.user:
-            job.guest_id = None
-        job.save(update_fields=['status', 'progress', 'error', 'user', 'guest_id', 'updated_at'])
-        if 'test' not in sys.argv:
-            try:
-                from .tasks import execute_download_task
-                execute_download_task.delay(str(job.id))
-            except Exception:
-                get_queue_worker().start()
-        AdminEvent.objects.create(actor=request.user, action='task_retry', target=str(task_id))
-        return Response({'task_id': str(job.id), 'status': 'pending'}, status=status.HTTP_202_ACCEPTED)
-
-    return Response({'error': 'Acción no permitida'}, status=status.HTTP_400_BAD_REQUEST)
+        AdminEvent.objects.create(actor=request.user, action='task_delete', target=str(task_id))
+        return Response({'success': True})
+    result = control_job(task_id, action)
+    AdminEvent.objects.create(actor=request.user, action=f'task_{action}', target=str(task_id))
+    return Response({'task_id': str(result.pk), 'status': result.status}, status=202 if action == 'retry' else 200)
 
 
 @api_view(['GET'])
