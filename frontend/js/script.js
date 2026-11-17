@@ -15,7 +15,11 @@ class DynatubeApp {
     this.init();
     this.updateUserProfile();
     this.setupAuthEventListeners();
-    this.syncSessionAndPublicConfig();
+    this.initStartup();
+  }
+
+  async initStartup() {
+    await this.syncSessionAndPublicConfig();
     this.restoreQueue();
   }
 

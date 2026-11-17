@@ -59,7 +59,7 @@ class AuthManager {
                 this.currentUser = data.user;
                 localStorage.setItem('user', JSON.stringify(data.user));
                 return data.user;
-            } else if (response.status === 401) {
+            } else if ([401, 403].includes(response.status)) {
                 this.clearLocalState();
             }
         } catch (e) {
@@ -186,7 +186,7 @@ class AuthManager {
             const data = await response.json();
 
             if (!response.ok) {
-                if ([401, 422].includes(response.status)) await this.logout();
+                if ([401, 403, 422].includes(response.status)) await this.logout();
                 const error = new Error(data.error || data.msg || 'No se pudo renovar la sesión');
                 error.status = response.status;
                 throw error;
@@ -243,15 +243,22 @@ class AuthManager {
 
         let response = await fetch(url, options);
 
-        if (response.status === 401 && (this.refreshToken || this.currentUser)) {
+        const isWrite = !['GET', 'HEAD', 'OPTIONS'].includes((options.method || 'GET').toUpperCase());
+        if ((response.status === 401 || (response.status === 403 && !isWrite && this.accessToken)) && (this.refreshToken || this.currentUser)) {
             try {
                 await this.refreshAccessToken();
                 if (this.accessToken) {
                     options.headers['Authorization'] = `Bearer ${this.accessToken}`;
+                } else {
+                    delete options.headers['Authorization'];
                 }
                 response = await fetch(url, options);
             } catch (error) {
                 this.clearLocalState();
+                delete options.headers['Authorization'];
+                if (!isWrite) {
+                    return fetch(url, options);
+                }
                 throw error;
             }
         }
