@@ -66,10 +66,19 @@ class DistributedMetadataCache:
 metadata_cache = DistributedMetadataCache()
 
 
-def ytdlp_cookie_options():
+def get_cookies_file_path() -> Path:
     cookies_file = getattr(settings, 'COOKIES_FILE', None)
     if cookies_file and Path(cookies_file).is_file():
-        return {'cookiefile': StringIO(Path(cookies_file).read_text(encoding='utf-8'))}
+        return Path(cookies_file)
+    downloads_dir = Path(getattr(settings, 'DOWNLOADS_DIR', Path(settings.BASE_DIR) / 'downloads'))
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    return downloads_dir / '.ytdlp_cookies.txt'
+
+
+def ytdlp_cookie_options():
+    cookie_path = get_cookies_file_path()
+    if cookie_path.is_file() and cookie_path.stat().st_size > 10:
+        return {'cookiefile': StringIO(cookie_path.read_text(encoding='utf-8', errors='ignore'))}
     browser = getattr(settings, 'YTDLP_BROWSER', '')
     return {'cookiesfrombrowser': (browser,)} if browser else {}
 

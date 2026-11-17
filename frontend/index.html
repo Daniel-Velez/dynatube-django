@@ -24,38 +24,47 @@
 <body>
 
   <!-- ==========================================
-       AUTH SCREEN
+       AUTH SCREEN (Django Native Session + Hybrid Auth)
        ========================================== -->
   <dialog id="authScreen" class="auth-screen" aria-label="Acceso a DynaTube">
     <div class="auth-container">
       <button id="closeAuth" class="btn-close-auth" aria-label="Cerrar">✕</button>
       <div class="auth-logo"><span class="logo-icon">⚡</span>Dynatube</div>
+      <div class="auth-security-badge">🔒 Autenticación y Sesiones Nativas de Django</div>
 
-      <div id="loginForm" class="auth-form active">
+      <div id="authAlertBox" class="auth-alert-box" hidden role="alert"></div>
+
+      <form id="loginForm" class="auth-form active" novalidate>
         <h2 class="auth-title">Iniciar Sesión</h2>
         <div class="form-group">
-          <label for="loginUsername">Usuario o Email</label>
-          <input type="text" id="loginUsername" class="form-input" placeholder="usuario o correo" autocomplete="username">
+          <label for="loginUsername">Usuario o Correo Electrónico</label>
+          <input type="text" id="loginUsername" class="form-input" placeholder="ej. admin o correo@dominio.com" autocomplete="username" required>
         </div>
         <div class="form-group">
           <label for="loginPassword">Contraseña</label>
-          <input type="password" id="loginPassword" class="form-input" placeholder="••••••••" autocomplete="current-password">
+          <div class="password-input-wrap">
+            <input type="password" id="loginPassword" class="form-input" placeholder="••••••••" autocomplete="current-password" required>
+            <button type="button" class="btn-toggle-pwd" data-target="loginPassword" aria-label="Mostrar u ocultar contraseña">👁️</button>
+          </div>
         </div>
-        <button class="btn-auth-submit" id="btnLogin">Iniciar Sesión</button>
-        <div class="auth-switch">
+        <label class="control-check" style="margin:6px 0 14px;font-size:12.5px;color:var(--text-secondary)">
+          <input type="checkbox" id="loginRememberMe" checked> Mantener mi sesión iniciada en este dispositivo (30 días)
+        </label>
+        <button type="submit" class="btn-auth-submit" id="btnLogin">Entrar a mi cuenta</button>
+        <div class="auth-switch" id="registerSwitchRow">
           ¿Sin cuenta? <a href="#" id="showRegister">Regístrate aquí</a>
         </div>
-      </div>
+      </form>
 
-      <div id="registerForm" class="auth-form">
+      <form id="registerForm" class="auth-form" novalidate>
         <h2 class="auth-title">Crear Cuenta</h2>
         <div class="form-group">
           <label for="registerUsername">Usuario</label>
-          <input type="text" id="registerUsername" class="form-input" placeholder="nombre de usuario" autocomplete="username">
+          <input type="text" id="registerUsername" class="form-input" placeholder="nombre de usuario (mín. 3 car.)" autocomplete="username" required>
         </div>
         <div class="form-group">
-          <label for="registerEmail">Email</label>
-          <input type="email" id="registerEmail" class="form-input" placeholder="tu@correo.com" autocomplete="email">
+          <label for="registerEmail">Correo Electrónico</label>
+          <input type="email" id="registerEmail" class="form-input" placeholder="tu@correo.com" autocomplete="email" required>
         </div>
         <div class="form-group">
           <label for="registerFullName">Nombre Completo</label>
@@ -63,17 +72,20 @@
         </div>
         <div class="form-group">
           <label for="registerPassword">Contraseña</label>
-          <input type="password" id="registerPassword" class="form-input" placeholder="mínimo 8 caracteres" autocomplete="new-password">
+          <div class="password-input-wrap">
+            <input type="password" id="registerPassword" class="form-input" placeholder="mínimo 8 caracteres" autocomplete="new-password" required>
+            <button type="button" class="btn-toggle-pwd" data-target="registerPassword" aria-label="Mostrar u ocultar contraseña">👁️</button>
+          </div>
         </div>
         <div class="form-group">
           <label for="registerPasswordConfirm">Confirmar Contraseña</label>
-          <input type="password" id="registerPasswordConfirm" class="form-input" placeholder="repite la contraseña" autocomplete="new-password">
+          <input type="password" id="registerPasswordConfirm" class="form-input" placeholder="repite la contraseña" autocomplete="new-password" required>
         </div>
-        <button class="btn-auth-submit" id="btnRegister">Crear Cuenta</button>
+        <button type="submit" class="btn-auth-submit" id="btnRegister">Crear Cuenta e Iniciar Sesión</button>
         <div class="auth-switch">
           ¿Ya tienes cuenta? <a href="#" id="showLogin">Inicia sesión</a>
         </div>
-      </div>
+      </form>
     </div>
   </dialog>
 
@@ -114,6 +126,7 @@
 
     <!-- MAIN CONTENT -->
     <main class="main-content">
+      <div id="systemNoticeBanner" class="system-notice-banner" hidden role="status"></div>
 
       <!-- SEARCH PAGE -->
       <section class="page active" id="search-page">
@@ -289,7 +302,10 @@
         <div class="admin-section" data-admin-pane="users">
           <div class="admin-page-header" style="margin-bottom:12px">
             <h3 style="margin:0">👥 Gestión de Usuarios del Sistema</h3>
-            <input class="form-input" id="adminUserSearch" type="search" placeholder="🔍 Buscar usuario o correo..." style="max-width:260px">
+            <div class="table-controls">
+              <input class="form-input" id="adminUserSearch" type="search" placeholder="🔍 Buscar usuario o correo..." style="max-width:240px">
+              <button class="btn-refresh" type="button" onclick="app.exportAdminCSV('users')">📥 Exportar CSV</button>
+            </div>
           </div>
           <form id="adminCreateUserForm" class="control-row admin-subcard" style="margin-bottom:14px">
             <strong style="width:100%;font-size:13px;color:var(--accent-cyan)">➕ Crear nuevo usuario manualmente</strong>
@@ -302,27 +318,64 @@
           <div id="adminUsersTable" class="admin-table-wrap"></div>
         </div>
 
-        <!-- SECCIÓN: SESIONES ACTIVAS -->
+        <!-- SECCIÓN: SESIONES ACTIVAS REALES DE DJANGO -->
         <div class="admin-section" id="adminSessionsTable" data-admin-pane="users"></div>
 
         <!-- SECCIÓN: ÚLTIMAS DESCARGAS -->
         <div class="admin-section" id="adminDownloadsTable" data-admin-pane="overview"></div>
 
-        <!-- SECCIÓN: CONFIGURACIÓN DEL SERVIDOR -->
+        <!-- SECCIÓN: CONFIGURACIÓN DEL SERVIDOR Y CUOTAS -->
         <section class="admin-section" data-admin-pane="system">
-          <h3>⚙️ Configuración de Descargas y Cuotas</h3>
+          <h3>⚙️ Configuración de Descargas, Red, Registro y Avisos</h3>
           <form id="adminSettingsForm" class="control-row">
             <label>Descargas simultáneas <input class="form-input" name="parallel_jobs" type="number" min="1" max="8" required></label>
             <label>Retención de archivos (horas) <input class="form-input" name="retention_hours" type="number" min="1" max="720" required></label>
             <label>Duración de caché (segundos) <input class="form-input" name="cache_seconds" type="number" min="0" max="3600" required></label>
             <label>Límite por video (MB, 0 = sin límite) <input class="form-input" name="max_job_size_mb" type="number" min="0" max="500000" placeholder="10240"></label>
             <label>Cuota por usuario (MB, 0 = sin límite) <input class="form-input" name="max_user_quota_mb" type="number" min="0" max="1000000" placeholder="51200"></label>
+            <label>Velocidad máx. por descarga (MB/s, 0 = libre) <input class="form-input" name="rate_limit_mbps" type="number" min="0" max="1000" placeholder="0"></label>
+            <label>Máx. tareas en cola por usuario <input class="form-input" name="max_active_per_user" type="number" min="1" max="100" placeholder="10"></label>
+            <label style="flex:1 1 100%">📢 Anuncio Global del Sistema (aparece arriba para todos los usuarios; déjalo vacío para ocultar)
+              <input class="form-input" name="system_notice" type="text" maxlength="280" placeholder="Ej: Mantenimiento programado hoy a las 22:00 hrs...">
+            </label>
             <label class="control-check"><input name="queue_paused" type="checkbox"> Pausar inicio de nuevas tareas</label>
             <label class="control-check"><input name="guest_downloads" type="checkbox"> Permitir descargas de invitados</label>
+            <label class="control-check"><input name="allow_registration" type="checkbox" checked> Permitir registro público de nuevas cuentas</label>
             <label class="control-check"><input name="admin_unlimited_storage" type="checkbox" checked> Almacenamiento ilimitado para Administradores</label>
             <button class="btn-refresh" type="submit">💾 Guardar configuración</button>
             <button class="btn-refresh" id="btnAdminCache" type="button">🧹 Vaciar caché de búsquedas</button>
           </form>
+        </section>
+
+        <!-- SECCIÓN: GESTOR DE COOKIES DE YOUTUBE (EVASIÓN ANTI-BOT) -->
+        <section class="admin-section" data-admin-pane="system" id="adminCookiesSection">
+          <div class="admin-page-header" style="margin-bottom:8px">
+            <div>
+              <h3 style="margin:0">🍪 Gestor de Cookies de YouTube (<code>yt-dlp</code> Anti-Bot) <span id="adminCookieBadge" class="badge">Verificando…</span></h3>
+              <p class="stat-sublabel" style="margin:4px 0 0">Si YouTube solicita verificación anti-bot en producción, sube o pega aquí tu archivo <code>cookies.txt</code> (formato Netscape). Se comparte automáticamente con los workers de Celery.</p>
+            </div>
+            <div class="table-controls">
+              <label class="btn-refresh" style="cursor:pointer;margin:0">
+                📂 Cargar archivo .txt <input type="file" id="adminCookieFileInput" accept=".txt" hidden>
+              </label>
+              <button class="btn-table btn-table-delete" type="button" id="btnDeleteCookies">🗑️ Borrar cookies</button>
+            </div>
+          </div>
+          <p id="adminCookieInfo" class="stat-sublabel" style="margin-bottom:8px"></p>
+          <textarea id="adminCookieTextarea" class="form-input" rows="4" style="width:100%;font-family:var(--font-mono);font-size:12px;margin-bottom:10px" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com	TRUE	/	TRUE	1899999999	PREF	..."></textarea>
+          <button class="btn-refresh" type="button" id="btnSaveCookies">💾 Guardar Cookies en el Servidor</button>
+        </section>
+
+        <!-- SECCIÓN: MOTOR DEL SERVIDOR Y ACTUALIZACIÓN DE YT-DLP -->
+        <section class="admin-section" data-admin-pane="system" id="adminSystemInfoSection">
+          <div class="admin-page-header" style="margin-bottom:12px">
+            <div>
+              <h3 style="margin:0">🚀 Motor de Extracción y Versiones del Servidor</h3>
+              <p class="stat-sublabel" style="margin:4px 0 0">Mantén <code>yt-dlp</code> actualizado con un clic cuando YouTube cambie sus algoritmos de extracción.</p>
+            </div>
+            <button class="btn-cleanup-failed" type="button" id="btnUpdateYtdlp">🔄 Actualizar motor yt-dlp ahora</button>
+          </div>
+          <div class="admin-grid" id="adminSystemVersionsGrid" style="margin-bottom:0"></div>
         </section>
 
         <!-- SECCIÓN: DIAGNÓSTICO DEL SISTEMA -->
@@ -337,7 +390,10 @@
 
         <!-- SECCIÓN: AUDITORÍA -->
         <section class="admin-section" data-admin-pane="system">
-          <h3>📜 Registro de Actividad de Administración</h3>
+          <div class="admin-page-header" style="margin-bottom:10px">
+            <h3 style="margin:0">📜 Registro de Actividad de Administración</h3>
+            <button class="btn-refresh" type="button" onclick="app.exportAdminCSV('audit')">📥 Exportar Auditoría (.CSV)</button>
+          </div>
           <div id="adminAuditTable" class="admin-table-scroll"></div>
         </section>
 

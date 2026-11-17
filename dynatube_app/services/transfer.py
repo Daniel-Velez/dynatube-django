@@ -77,6 +77,14 @@ def transfer(task: dict, directory: Path, progress_callback=None, cancel_check=N
     if max_bytes:
         opts["max_filesize"] = max_bytes
 
+    try:
+        from dynatube_app.models import AppSettings
+        rate_mb = getattr(AppSettings.get_settings(), 'rate_limit_mbps', 0)
+        if rate_mb and rate_mb > 0:
+            opts["ratelimit"] = int(rate_mb * 1024 * 1024)
+    except Exception:
+        pass
+
     if ffmpeg_location:
         opts["ffmpeg_location"] = ffmpeg_location
 

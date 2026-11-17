@@ -15,7 +15,38 @@ class DynatubeApp {
     this.init();
     this.updateUserProfile();
     this.setupAuthEventListeners();
+    this.syncSessionAndPublicConfig();
     this.restoreQueue();
+  }
+
+  async syncSessionAndPublicConfig() {
+    try {
+      await authManager.syncSessionWithDjango();
+      this.updateUserProfile();
+    } catch {}
+    try {
+      const res = await fetch('/api/config', { credentials: 'same-origin' });
+      if (res.ok) {
+        const cfg = await res.json();
+        this.applyPublicConfig(cfg);
+      }
+    } catch {}
+  }
+
+  applyPublicConfig(cfg) {
+    const banner = document.getElementById('systemNoticeBanner');
+    if (banner) {
+      if (cfg.system_notice) {
+        banner.hidden = false;
+        banner.textContent = `📢 Aviso del Servidor: ${cfg.system_notice}`;
+      } else {
+        banner.hidden = true;
+      }
+    }
+    const regSwitch = document.getElementById('registerSwitchRow');
+    if (regSwitch) {
+      regSwitch.style.display = cfg.allow_registration === false ? 'none' : '';
+    }
   }
 
   // ==========================================
@@ -115,6 +146,10 @@ class DynatubeApp {
       btn.addEventListener('click', () => this.switchAdminTab(btn.dataset.adminTab));
     });
     document.getElementById('btnAdminDiagnostics').addEventListener('click', () => this.runAdminDiagnostics());
+    document.getElementById('btnSaveCookies')?.addEventListener('click', () => this.saveAdminCookies());
+    document.getElementById('btnDeleteCookies')?.addEventListener('click', () => this.deleteAdminCookies());
+    document.getElementById('adminCookieFileInput')?.addEventListener('change', e => this.handleCookieFileUpload(e));
+    document.getElementById('btnUpdateYtdlp')?.addEventListener('click', () => this.updateAdminYtdlp());
     document.getElementById('btnAdminFailures').addEventListener('click', () => {
       const filter = document.getElementById('adminJobFilter');
       filter.value = filter.value === 'error' ? '' : 'error';
@@ -132,19 +167,32 @@ class DynatubeApp {
   setupAuthEventListeners() {
     document.getElementById('showRegister')?.addEventListener('click', e => {
       e.preventDefault();
+      this.clearAuthAlert();
       document.getElementById('loginForm').classList.remove('active');
       document.getElementById('registerForm').classList.add('active');
     });
     document.getElementById('showLogin')?.addEventListener('click', e => {
       e.preventDefault();
+      this.clearAuthAlert();
       document.getElementById('registerForm').classList.remove('active');
       document.getElementById('loginForm').classList.add('active');
     });
-    document.getElementById('btnLogin')?.addEventListener('click', () => this.handleLogin());
-    document.getElementById('loginPassword')?.addEventListener('keypress', e => {
-      if (e.key === 'Enter') this.handleLogin();
+    document.getElementById('loginForm')?.addEventListener('submit', e => {
+      e.preventDefault();
+      this.handleLogin();
     });
-    document.getElementById('btnRegister')?.addEventListener('click', () => this.handleRegister());
+    document.getElementById('registerForm')?.addEventListener('submit', e => {
+      e.preventDefault();
+      this.handleRegister();
+    });
+    document.querySelectorAll('.btn-toggle-pwd').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const input = document.getElementById(btn.dataset.target);
+        if (!input) return;
+        input.type = input.type === 'password' ? 'text' : 'password';
+        btn.textContent = input.type === 'password' ? '👁️' : '🙈';
+      });
+    });
   }
 
   registerServiceWorker() {
@@ -154,22 +202,30 @@ class DynatubeApp {
   }
 
   // ==========================================
-  // AUTH
+  // AUTH (Sesión Nativa de Django)
   // ==========================================
+  clearAuthAlert() {
+    const box = document.getElementById('authAlertBox');
+    if (box) { box.hidden = true; box.textContent = ''; }
+  }
+
   async handleLogin() {
+    this.clearAuthAlert();
     const username = document.getElementById('loginUsername').value.trim();
     const password = document.getElementById('loginPassword').value;
+    const rememberMe = document.getElementById('loginRememberMe')?.checked ?? true;
     const btn = document.getElementById('btnLogin');
-    if (!username || !password) return this.showAuthError('Completa todos los campos');
+    if (!username || !password) return this.showAuthError('Ingresa tu usuario/correo y contraseña');
 
     btn.classList.add('loading'); btn.disabled = true;
     try {
-      await authManager.login(username, password);
+      await authManager.login(username, password, rememberMe);
       document.getElementById('authScreen').close();
+      document.getElementById('loginPassword').value = '';
       this.updateUserProfile();
       this.restoreQueue();
       if (this.currentPage === 'history') this.loadHistory();
-      this.showToast('¡Bienvenido de vuelta!', 'success');
+      this.showToast('¡Sesión iniciada correctamente!', 'success');
     } catch (err) {
       this.showAuthError(err.message);
     } finally {
@@ -178,6 +234,7 @@ class DynatubeApp {
   }
 
   async handleRegister() {
+    this.clearAuthAlert();
     const username = document.getElementById('registerUsername').value.trim();
     const email = document.getElementById('registerEmail').value.trim();
     const fullName = document.getElementById('registerFullName').value.trim();
@@ -185,19 +242,17 @@ class DynatubeApp {
     const confirm = document.getElementById('registerPasswordConfirm').value;
     const btn = document.getElementById('btnRegister');
 
-    if (!username || !email || !password || !fullName) return this.showAuthError('Completa todos los campos', 'register');
+    if (!username || !email || !password) return this.showAuthError('Completa usuario, correo y contraseña', 'register');
     if (password !== confirm) return this.showAuthError('Las contraseñas no coinciden', 'register');
-    if (password.length < 8) return this.showAuthError('Mínimo 8 caracteres', 'register');
+    if (password.length < 8) return this.showAuthError('La contraseña debe tener al menos 8 caracteres', 'register');
 
     btn.classList.add('loading'); btn.disabled = true;
     try {
       await authManager.register(username, email, password, fullName);
-      this.showAuthSuccess('¡Cuenta creada! Inicia sesión', 'register');
-      setTimeout(() => {
-        document.getElementById('registerForm').classList.remove('active');
-        document.getElementById('loginForm').classList.add('active');
-        document.getElementById('loginUsername').value = username;
-      }, 2000);
+      document.getElementById('authScreen').close();
+      this.updateUserProfile();
+      this.restoreQueue();
+      this.showToast('¡Cuenta creada y sesión iniciada!', 'success');
     } catch (err) {
       this.showAuthError(err.message, 'register');
     } finally {
@@ -205,24 +260,12 @@ class DynatubeApp {
     }
   }
 
-  showAuthError(msg, form = 'login') {
-    const el = document.getElementById(form === 'login' ? 'loginForm' : 'registerForm');
-    el.querySelector('.form-error')?.remove();
-    const d = document.createElement('div');
-    d.className = 'form-error';
-    d.textContent = msg;
-    el.insertBefore(d, el.querySelector('.btn-auth-submit'));
-    setTimeout(() => d.remove(), 5000);
-  }
-
-  showAuthSuccess(msg, form = 'login') {
-    const el = document.getElementById(form === 'login' ? 'loginForm' : 'registerForm');
-    el.querySelector('.form-success')?.remove();
-    const d = document.createElement('div');
-    d.className = 'form-success';
-    d.textContent = msg;
-    el.insertBefore(d, el.querySelector('.btn-auth-submit'));
-    setTimeout(() => d.remove(), 4000);
+  showAuthError(msg) {
+    const box = document.getElementById('authAlertBox');
+    if (box) {
+      box.hidden = false;
+      box.textContent = `⚠️ ${msg}`;
+    }
   }
 
   updateUserProfile() {
@@ -871,7 +914,8 @@ class DynatubeApp {
       this.renderAdminCharts(data);
       await Promise.all([
         this.loadAdminUsers(), this.loadAdminDownloads(), this.loadAdminSessions(),
-        this.loadAdminSettings(), this.loadAdminJobs(), this.loadAdminStorage(), this.loadAdminAudit()
+        this.loadAdminSettings(), this.loadAdminJobs(), this.loadAdminStorage(),
+        this.loadAdminCookies(), this.loadAdminSystemInfo(), this.loadAdminAudit()
       ]);
     } catch (err) {
       this.showToast(`Error: ${err.message}`, 'error');
@@ -925,14 +969,19 @@ class DynatubeApp {
       cache_seconds: fields.cache_seconds.valueAsNumber,
       queue_paused: fields.queue_paused.checked,
       guest_downloads: fields.guest_downloads.checked,
+      allow_registration: fields.allow_registration ? fields.allow_registration.checked : true,
       max_job_size_mb: fields.max_job_size_mb ? (isNaN(fields.max_job_size_mb.valueAsNumber) ? 0 : fields.max_job_size_mb.valueAsNumber) : 10240,
       max_user_quota_mb: fields.max_user_quota_mb ? (isNaN(fields.max_user_quota_mb.valueAsNumber) ? 0 : fields.max_user_quota_mb.valueAsNumber) : 51200,
+      rate_limit_mbps: fields.rate_limit_mbps ? (isNaN(fields.rate_limit_mbps.valueAsNumber) ? 0 : fields.rate_limit_mbps.valueAsNumber) : 0,
+      max_active_per_user: fields.max_active_per_user ? (isNaN(fields.max_active_per_user.valueAsNumber) ? 10 : fields.max_active_per_user.valueAsNumber) : 10,
+      system_notice: fields.system_notice ? fields.system_notice.value.trim() : '',
       admin_unlimited_storage: fields.admin_unlimited_storage ? fields.admin_unlimited_storage.checked : true
     };
     try {
-      await this.adminRequest('settings', {
+      const updated = await this.adminRequest('settings', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
       });
+      this.applyPublicConfig(updated);
       this.showToast('Configuración guardada', 'success');
       await Promise.all([this.loadAdminAudit(), this.refreshAdminLiveTick()]);
     } catch (error) { this.showToast(error.message, 'error'); }
@@ -1378,7 +1427,10 @@ class DynatubeApp {
       const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/downloads?limit=50`);
       const dls = await res.json();
       el.innerHTML = `
-        <div class="admin-section-title">⬇️ Últimas Descargas Completadas en el Servidor</div>
+        <div class="admin-page-header" style="margin-bottom:10px">
+          <div class="admin-section-title" style="margin:0">⬇️ Últimas Descargas Completadas en el Servidor</div>
+          <button class="btn-refresh" type="button" onclick="app.exportAdminCSV('downloads')">📥 Exportar Descargas (.CSV)</button>
+        </div>
         <div class="admin-table-wrap">
           <table>
             <thead><tr><th>ID</th><th>Usuario</th><th>Título</th><th>Tipo</th><th>Tamaño</th><th>Fecha</th></tr></thead>
@@ -1407,18 +1459,29 @@ class DynatubeApp {
       const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/sessions`);
       const sessions = await res.json();
       el.innerHTML = `
-        <div class="admin-section-title">🔐 Sesiones y Accesos Recientes</div>
+        <div class="admin-page-header" style="margin-bottom:10px">
+          <div>
+            <div class="admin-section-title" style="margin:0">🔐 Sesiones Nativas Activas de Django (<code>django_session</code>)</div>
+            <p class="stat-sublabel" style="margin:2px 0 0">Sesiones gestionadas en servidor (PostgreSQL + Redis). Revocar una sesión desconecta inmediatamente el dispositivo.</p>
+          </div>
+          <button class="btn-table btn-table-delete" type="button" onclick="app.revokeAllAdminSessions()">🚫 Cerrar todas las demás sesiones</button>
+        </div>
         <div class="admin-table-wrap">
           <table>
-            <thead><tr><th>ID</th><th>Usuario</th><th>Modo</th><th>Última Actividad</th><th>Acción</th></tr></thead>
+            <thead><tr><th>Clave Sesión</th><th>Usuario</th><th>IP / Origen</th><th>Navegador / Dispositivo</th><th>Iniciada</th><th>Expira</th><th>Acción</th></tr></thead>
             <tbody>
               ${sessions.map(s => `
                 <tr>
-                  <td><code style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">#${s.id}</code></td>
-                  <td><strong>${this.escapeHtml(s.username)}</strong></td>
-                  <td style="font-family:var(--font-mono);font-size:11px">${s.ip_address}</td>
+                  <td><code style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">${this.escapeHtml(s.short_key || s.id)}</code></td>
+                  <td>
+                    <strong>${this.escapeHtml(s.username)}</strong>
+                    ${s.is_current ? '<span class="badge badge-active" style="margin-left:5px">Tu sesión actual</span>' : ''}
+                  </td>
+                  <td style="font-family:var(--font-mono);font-size:11px">${this.escapeHtml(s.ip_address)}</td>
+                  <td style="font-size:11.5px;color:var(--text-secondary);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${this.escapeHtml(s.user_agent || '')}">${this.escapeHtml(s.user_agent || 'Navegador Web')}</td>
                   <td style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">${new Date(s.created_at).toLocaleString()}</td>
-                  <td><button class="btn-table btn-table-revoke" onclick="app.revokeSession(${s.id})">Revocar</button></td>
+                  <td style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">${s.expires_at ? new Date(s.expires_at).toLocaleDateString() : '—'}</td>
+                  <td><button class="btn-table btn-table-revoke" onclick="app.revokeSession('${this.escapeHtml(s.session_key || s.id)}')">Revocar</button></td>
                 </tr>
               `).join('')}
             </tbody>
@@ -1426,6 +1489,148 @@ class DynatubeApp {
         </div>
       `;
     } catch { }
+  }
+
+  async revokeAllAdminSessions() {
+    if (!confirm('¿Cerrar todas las sesiones activas de otros dispositivos/usuarios (excepto tu sesión actual)?')) return;
+    try {
+      const data = await this.adminRequest('sessions/revoke-all', { method: 'POST' });
+      this.showToast(data.message || 'Sesiones revocadas', 'success');
+      await Promise.all([this.loadAdminSessions(), this.loadAdminAudit()]);
+    } catch (error) {
+      this.showToast(error.message, 'error');
+    }
+  }
+
+  async loadAdminCookies() {
+    const badge = document.getElementById('adminCookieBadge');
+    const info = document.getElementById('adminCookieInfo');
+    if (!badge || !info) return;
+    try {
+      const data = await this.adminRequest('cookies');
+      if (data.active) {
+        badge.className = 'badge badge-active';
+        badge.textContent = `✔ Activas (${data.entries} cookies · ${data.size_kb} KB)`;
+        info.textContent = `Archivo cookies.txt cargado en el volumen compartido. Última actualización: ${new Date(data.updated_at).toLocaleString()}.`;
+      } else {
+        badge.className = 'badge badge-warn';
+        badge.textContent = 'Sin configurar';
+        info.textContent = 'No hay archivo cookies.txt cargado actualmente. Las descargas usan extracción estándar.';
+      }
+    } catch {}
+  }
+
+  handleCookieFileUpload(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const textarea = document.getElementById('adminCookieTextarea');
+      if (textarea) textarea.value = String(reader.result || '');
+      this.showToast(`Archivo "${file.name}" cargado en el editor. Pulsa Guardar Cookies para aplicar.`, 'info');
+    };
+    reader.readAsText(file);
+  }
+
+  async saveAdminCookies() {
+    const textarea = document.getElementById('adminCookieTextarea');
+    const content = textarea ? textarea.value.trim() : '';
+    if (!content) {
+      this.showToast('Pega el contenido de cookies.txt o carga un archivo .txt primero', 'error');
+      return;
+    }
+    try {
+      const data = await this.adminRequest('cookies', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content })
+      });
+      this.showToast(data.message || 'Cookies guardadas', 'success');
+      textarea.value = '';
+      await Promise.all([this.loadAdminCookies(), this.loadAdminSystemInfo(), this.loadAdminAudit()]);
+    } catch (error) {
+      this.showToast(error.message, 'error');
+    }
+  }
+
+  async deleteAdminCookies() {
+    if (!confirm('¿Eliminar el archivo cookies.txt del servidor?')) return;
+    try {
+      const data = await this.adminRequest('cookies', { method: 'DELETE' });
+      this.showToast(data.message || 'Cookies eliminadas', 'success');
+      await Promise.all([this.loadAdminCookies(), this.loadAdminSystemInfo(), this.loadAdminAudit()]);
+    } catch (error) {
+      this.showToast(error.message, 'error');
+    }
+  }
+
+  async loadAdminSystemInfo() {
+    const grid = document.getElementById('adminSystemVersionsGrid');
+    if (!grid) return;
+    try {
+      const info = await this.adminRequest('system-info');
+      grid.innerHTML = `
+        <div class="admin-stat-card">
+          <div class="stat-value" style="font-size:18px">${this.escapeHtml(info.ytdlp_version)}</div>
+          <div class="stat-label">📦 Motor yt-dlp</div>
+          <div class="stat-sublabel">Extractor multimedia activo</div>
+        </div>
+        <div class="admin-stat-card">
+          <div class="stat-value" style="font-size:18px">Django ${this.escapeHtml(info.django_version)}</div>
+          <div class="stat-label">🐍 Python ${this.escapeHtml(info.python_version)}</div>
+          <div class="stat-sublabel">Sesiones: <code>${this.escapeHtml(info.session_engine)}</code></div>
+        </div>
+        <div class="admin-stat-card">
+          <div class="stat-value" style="font-size:16px">${this.escapeHtml(info.ffmpeg_version.slice(0, 22))}</div>
+          <div class="stat-label">🎬 Motor FFmpeg</div>
+          <div class="stat-sublabel">Conversión y remuxing</div>
+        </div>
+        <div class="admin-stat-card">
+          <div class="stat-value" style="font-size:16px">${this.escapeHtml(info.os_platform)}</div>
+          <div class="stat-label">🖥️ Entorno del Servidor</div>
+          <div class="stat-sublabel">Cookies: ${info.cookies_active ? '✔ Activas' : 'No cargadas'}</div>
+        </div>
+      `;
+    } catch {}
+  }
+
+  async updateAdminYtdlp() {
+    const btn = document.getElementById('btnUpdateYtdlp');
+    if (!confirm('¿Actualizar yt-dlp a la última versión disponible desde PyPI?')) return;
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Actualizando yt-dlp...'; }
+    try {
+      const data = await this.adminRequest('system-info', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'update_ytdlp' })
+      });
+      this.showToast(data.message || 'yt-dlp actualizado', 'success');
+      await Promise.all([this.loadAdminSystemInfo(), this.loadAdminAudit()]);
+    } catch (error) {
+      this.showToast(error.message, 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '🔄 Actualizar motor yt-dlp ahora'; }
+    }
+  }
+
+  async exportAdminCSV(dataset) {
+    try {
+      const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/export/${dataset}`);
+      if (!res.ok) throw new Error('No se pudo exportar el archivo CSV');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `dynatube_${dataset}_${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      this.showToast(`Reporte ${dataset}.csv descargado`, 'success');
+      await this.loadAdminAudit();
+    } catch (err) {
+      this.showToast(err.message, 'error');
+    }
   }
 
   async toggleUserActive(userId, isActive) {
@@ -1463,9 +1668,9 @@ class DynatubeApp {
   }
 
   async revokeSession(sessionId) {
-    if (!confirm('¿Revocar esta sesión?')) return;
+    if (!confirm('¿Revocar esta sesión del servidor?')) return;
     try {
-      const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/sessions/${sessionId}`, { method: 'DELETE' });
+      const res = await authManager.fetchWithAuth(`${authManager.API_BASE}/api/admin/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
       if (!res.ok) throw new Error();
       this.showToast('Sesión revocada', 'success');
       this.loadAdminSessions();

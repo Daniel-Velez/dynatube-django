@@ -1,12 +1,27 @@
+import csv
 import json
 import os
+import platform
 import shutil
+import subprocess
 import sys
 import uuid
 from pathlib import Path
 
+import django
+import yt_dlp
 from django.conf import settings
-from django.contrib.auth import authenticate, get_user_model, login, logout
+from django.contrib.auth import (
+    authenticate,
+    get_user_model,
+    login,
+    logout,
+    update_session_auth_hash,
+)
+from django.contrib.auth.password_validation import validate_password
+from django.contrib.sessions.models import Session
+from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.db import connection, models, transaction
 from django.db.models import Count, Q
@@ -25,6 +40,7 @@ from .services import diagnostics as diag_service
 from .services.converter import convert_local_file_to_mp3, sanitize_filename
 from .services.media import (
     extract_video_metadata,
+    get_cookies_file_path,
     metadata_cache,
     search_metadata,
     youtube_url,
@@ -79,26 +95,92 @@ def task_to_dict(task, request=None):
 
 
 # -------------------------------------------------------------
-# AUTHENTICATION VIEWS
+# AUTHENTICATION VIEWS (Native Django Auth + Sessions + JWT)
 # -------------------------------------------------------------
+def _get_client_ip(request) -> str:
+    xff = request.META.get('HTTP_X_FORWARDED_FOR')
+    if xff:
+        return xff.split(',')[0].strip()
+    return request.META.get('REMOTE_ADDR') or '127.0.0.1'
+
+
+def _bind_django_session(request, user, remember_me: bool = True):
+    """
+    Inicia la sesión nativa de Django (django.contrib.auth.login),
+    migra las descargas de invitado a la cuenta del usuario y registra metadatos de sesión.
+    """
+    prev_guest_id = request.session.get('download_guest')
+    login(request, user, backend='dynatube_app.authentication.EmailOrUsernameModelBackend')
+    if remember_me:
+        request.session.set_expiry(60 * 60 * 24 * 30)  # 30 días
+    else:
+        request.session.set_expiry(0)  # Al cerrar el navegador
+
+    request.session['ip_address'] = _get_client_ip(request)
+    request.session['user_agent'] = (request.META.get('HTTP_USER_AGENT') or 'Navegador Web')[:160]
+    request.session['username'] = user.username
+    request.session['created_at'] = timezone.now().isoformat()
+
+    if prev_guest_id:
+        DownloadJob.objects.filter(guest_id=prev_guest_id, user__isnull=True).update(
+            user=user, guest_id=None
+        )
+
+
+def _serialize_user(user) -> dict:
+    return {
+        'id': user.id,
+        'username': user.username,
+        'email': user.email,
+        'full_name': user.first_name,
+        'is_admin': user.is_staff or user.is_superuser,
+        'last_login': user.last_login.isoformat() if user.last_login else None,
+    }
+
+
+@api_view(['GET'])
+@permission_classes([permissions.AllowAny])
+def public_config_view(request):
+    app_settings = AppSettings.get_settings()
+    return Response({
+        'system_notice': app_settings.system_notice,
+        'allow_registration': app_settings.allow_registration,
+        'guest_downloads': app_settings.guest_downloads,
+        'queue_paused': app_settings.queue_paused,
+    })
+
+
 @api_view(['POST'])
 @permission_classes([permissions.AllowAny])
 def auth_register(request):
+    app_settings = AppSettings.get_settings()
+    if not app_settings.allow_registration:
+        return Response(
+            {'error': 'El registro público de nuevas cuentas está desactivado por el administrador'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
     data = request.data
-    username = data.get('username', '').strip()
-    email = data.get('email', '').strip()
-    password = data.get('password', '')
-    full_name = data.get('full_name', '').strip()
+    username = (data.get('username') or '').strip()
+    email = (data.get('email') or '').strip().lower()
+    password = data.get('password') or ''
+    full_name = (data.get('full_name') or '').strip()
 
     if not 3 <= len(username) <= 50 or not 0 < len(email) <= 100:
-        return Response({'error': 'Usuario o correo fuera de los límites'}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'error': 'Usuario (3-50 car.) y correo válido son obligatorios'}, status=status.HTTP_400_BAD_REQUEST)
     if len(password) < 8 or len(password.encode('utf-8')) > 72:
-        return Response({'error': 'La contraseña debe tener al menos 8 caracteres y máx 72 bytes'}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'error': 'La contraseña debe tener al menos 8 caracteres'}, status=status.HTTP_400_BAD_REQUEST)
 
     if User.objects.filter(username__iexact=username).exists():
         return Response({'error': 'El nombre de usuario ya está registrado'}, status=status.HTTP_400_BAD_REQUEST)
     if User.objects.filter(email__iexact=email).exists():
         return Response({'error': 'El correo electrónico ya está registrado'}, status=status.HTTP_400_BAD_REQUEST)
+
+    temp_user = User(username=username, email=email, first_name=full_name)
+    try:
+        validate_password(password, user=temp_user)
+    except ValidationError as exc:
+        return Response({'error': ' · '.join(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
     user = User.objects.create_user(
         username=username,
@@ -106,18 +188,14 @@ def auth_register(request):
         password=password,
         first_name=full_name,
     )
+    _bind_django_session(request, user, remember_me=True)
     refresh = RefreshToken.for_user(user)
     return Response({
         'success': True,
         'access_token': str(refresh.access_token),
         'refresh_token': str(refresh),
-        'user': {
-            'id': user.id,
-            'username': user.username,
-            'email': user.email,
-            'full_name': user.first_name,
-            'is_admin': user.is_staff or user.is_superuser,
-        }
+        'session_auth': True,
+        'user': _serialize_user(user),
     }, status=status.HTTP_201_CREATED)
 
 
@@ -125,58 +203,95 @@ def auth_register(request):
 @permission_classes([permissions.AllowAny])
 def auth_login(request):
     data = request.data
-    username_or_email = data.get('username', '').strip()
-    password = data.get('password', '')
+    username_or_email = (data.get('username') or '').strip()
+    password = data.get('password') or ''
+    remember_me = bool(data.get('remember_me', True))
 
-    user = None
-    if '@' in username_or_email:
-        user_obj = User.objects.filter(email__iexact=username_or_email).first()
-        if user_obj:
-            user = authenticate(request, username=user_obj.username, password=password)
-    else:
-        user = authenticate(request, username=username_or_email, password=password)
+    if not username_or_email or not password:
+        return Response({'error': 'Ingresa tu usuario/correo y contraseña'}, status=status.HTTP_400_BAD_REQUEST)
 
+    client_ip = _get_client_ip(request)
+    rate_key = f"auth_fail:{client_ip}:{username_or_email.lower()}"
+    attempts = cache.get(rate_key, 0)
+    if attempts >= 6:
+        return Response(
+            {'error': 'Demasiados intentos fallidos. Por seguridad, espera 5 minutos antes de volver a intentar.'},
+            status=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
+    # Check if account exists but is inactive first to give accurate feedback
+    candidate = User.objects.filter(
+        Q(username__iexact=username_or_email) | Q(email__iexact=username_or_email)
+    ).first()
+    if candidate and not candidate.is_active and candidate.check_password(password):
+        return Response({'error': 'Tu cuenta se encuentra desactivada por un administrador'}, status=status.HTTP_403_FORBIDDEN)
+
+    # Native Django authenticate() using EmailOrUsernameModelBackend
+    user = authenticate(request, username=username_or_email, password=password)
     if not user:
-        return Response({'error': 'Usuario o contraseña incorrectos'}, status=status.HTTP_401_UNAUTHORIZED)
-    if not user.is_active:
-        return Response({'error': 'La cuenta se encuentra desactivada'}, status=status.HTTP_403_FORBIDDEN)
+        cache.set(rate_key, attempts + 1, timeout=300)
+        remaining = max(0, 5 - attempts)
+        msg = 'Usuario o contraseña incorrectos'
+        if remaining <= 2:
+            msg += f' ({remaining} intentos restantes)'
+        return Response({'error': msg}, status=status.HTTP_401_UNAUTHORIZED)
 
+    cache.delete(rate_key)
+
+    # Native Django session login()
+    _bind_django_session(request, user, remember_me=remember_me)
     refresh = RefreshToken.for_user(user)
-    user.last_login = timezone.now()
-    user.save(update_fields=['last_login'])
 
     return Response({
         'access_token': str(refresh.access_token),
         'refresh_token': str(refresh),
-        'user': {
-            'id': user.id,
-            'username': user.username,
-            'email': user.email,
-            'full_name': user.first_name,
-            'is_admin': user.is_staff or user.is_superuser,
-        }
+        'session_auth': True,
+        'user': _serialize_user(user),
     })
 
 
 @api_view(['GET'])
 def auth_me(request):
-    if not request.user.is_authenticated:
+    if not request.user or not request.user.is_authenticated:
         return Response({'error': 'No autenticado'}, status=status.HTTP_401_UNAUTHORIZED)
-    user = request.user
     return Response({
-        'user': {
-            'id': user.id,
-            'username': user.username,
-            'email': user.email,
-            'full_name': user.first_name,
-            'is_admin': user.is_staff or user.is_superuser,
-        }
+        'session_auth': True,
+        'user': _serialize_user(request.user),
     })
+
+
+@api_view(['POST'])
+def auth_change_password(request):
+    if not request.user or not request.user.is_authenticated:
+        return Response({'error': 'Debes iniciar sesión'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    current_password = request.data.get('current_password') or ''
+    new_password = request.data.get('new_password') or ''
+
+    user = request.user
+    if not user.check_password(current_password):
+        return Response({'error': 'La contraseña actual no es correcta'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        validate_password(new_password, user=user)
+    except ValidationError as exc:
+        return Response({'error': ' · '.join(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+
+    user.set_password(new_password)
+    user.save(update_fields=['password'])
+    # Mantiene la sesión activa de Django tras el cambio de contraseña
+    update_session_auth_hash(request, user)
+    return Response({'success': True, 'message': 'Contraseña actualizada correctamente'})
 
 
 @api_view(['POST'])
 @permission_classes([permissions.AllowAny])
 def auth_refresh(request):
+    # Si ya tiene sesión nativa de Django activa, emitir nuevo token directamente
+    if request.user and request.user.is_authenticated:
+        refresh = RefreshToken.for_user(request.user)
+        return Response({'access_token': str(refresh.access_token), 'user': _serialize_user(request.user)})
+
     refresh_token = request.data.get('refresh_token') or request.META.get('HTTP_AUTHORIZATION', '').replace('Bearer ', '')
     if not refresh_token:
         return Response({'error': 'Token de refresco requerido'}, status=status.HTTP_400_BAD_REQUEST)
@@ -184,7 +299,7 @@ def auth_refresh(request):
         refresh = RefreshToken(refresh_token)
         return Response({'access_token': str(refresh.access_token)})
     except Exception:
-        return Response({'error': 'Token inválido o expirado'}, status=status.HTTP_401_UNAUTHORIZED)
+        return Response({'error': 'Sesión expirada, vuelve a iniciar sesión'}, status=status.HTTP_401_UNAUTHORIZED)
 
 
 @api_view(['POST'])
@@ -281,10 +396,11 @@ def start_download_view(request):
             return Response({'error': 'La cola de invitados está llena. Intenta más tarde'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
     if not is_admin:
+        max_per_user = max(1, int(app_settings.max_active_per_user or 10))
         user_clause = {'user': user} if user else {'guest_id': guest_id, 'user__isnull': True}
         owner_active_count = DownloadJob.objects.filter(status__in=ACTIVE_STATUSES, **user_clause).count()
-        if owner_active_count >= 10:
-            return Response({'error': 'Ya tienes 10 tareas en la cola'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+        if owner_active_count >= max_per_user:
+            return Response({'error': f'Ya tienes {max_per_user} tareas activas en la cola'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
     global_active = DownloadJob.objects.filter(status__in=ACTIVE_STATUSES).count()
     if global_active >= 100:
@@ -1022,20 +1138,60 @@ def admin_bulk_jobs_view(request):
 
 @api_view(['GET'])
 def admin_sessions_view(request):
+    """
+    Lista las sesiones reales activas de Django (django.contrib.sessions.models.Session)
+    junto con el estado de acceso reciente de los usuarios.
+    """
     if not is_admin_user(request.user):
         return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
-    users = User.objects.filter(is_active=True).exclude(last_login__isnull=True).order_by('-last_login')[:50]
+
+    current_key = request.session.session_key
+    active_sessions = Session.objects.filter(expire_date__gt=timezone.now()).order_by('-expire_date')[:100]
+    users_map = {str(u.id): u for u in User.objects.all()}
+
     result = []
-    for u in users:
+    seen_users = set()
+    for sess in active_sessions:
+        try:
+            decoded = sess.get_decoded()
+        except Exception:
+            continue
+        uid = str(decoded.get('_auth_user_id') or '')
+        if not uid:
+            continue
+        user_obj = users_map.get(uid)
+        uname = decoded.get('username') or (user_obj.username if user_obj else f'Usuario #{uid}')
+        seen_users.add(uid)
         result.append({
-            'id': u.id,
-            'user_id': u.id,
-            'username': u.username,
-            'ip_address': 'Local / JWT',
-            'user_agent': 'Navegador Web',
-            'created_at': u.last_login.isoformat() if u.last_login else u.date_joined.isoformat(),
-            'expires_at': (u.last_login + timezone.timedelta(days=30)).isoformat() if u.last_login else '',
+            'id': sess.session_key,
+            'session_key': sess.session_key,
+            'short_key': sess.session_key[:10] + '…',
+            'user_id': int(uid) if uid.isdigit() else uid,
+            'username': uname,
+            'ip_address': decoded.get('ip_address') or 'Sesión Django',
+            'user_agent': decoded.get('user_agent') or 'Navegador Web',
+            'created_at': decoded.get('created_at') or (user_obj.last_login.isoformat() if user_obj and user_obj.last_login else timezone.now().isoformat()),
+            'expires_at': sess.expire_date.isoformat(),
+            'is_current': sess.session_key == current_key,
         })
+
+    # Fallback: include recently logged-in users via JWT if they don't have a DB session row yet
+    recent_users = User.objects.filter(is_active=True).exclude(last_login__isnull=True).order_by('-last_login')[:25]
+    for u in recent_users:
+        if str(u.id) not in seen_users:
+            result.append({
+                'id': f'user-{u.id}',
+                'session_key': f'user-{u.id}',
+                'short_key': f'jwt-#{u.id}',
+                'user_id': u.id,
+                'username': u.username,
+                'ip_address': 'Token JWT / Web',
+                'user_agent': 'Cliente Web',
+                'created_at': u.last_login.isoformat(),
+                'expires_at': (u.last_login + timezone.timedelta(days=14)).isoformat(),
+                'is_current': u.id == request.user.id,
+            })
+
     return Response(result)
 
 
@@ -1043,8 +1199,38 @@ def admin_sessions_view(request):
 def admin_revoke_session_view(request, session_id):
     if not is_admin_user(request.user):
         return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
-    AdminEvent.objects.create(actor=request.user, action='session_revoke', target=str(session_id))
-    return Response({'success': True})
+
+    session_key = str(session_id)
+    if session_key.startswith('user-'):
+        uid = session_key.replace('user-', '')
+        # Delete any Django sessions belonging to this user ID
+        for s in Session.objects.filter(expire_date__gt=timezone.now()):
+            try:
+                if str(s.get_decoded().get('_auth_user_id')) == uid:
+                    s.delete()
+            except Exception:
+                pass
+    else:
+        Session.objects.filter(session_key=session_key).delete()
+
+    AdminEvent.objects.create(actor=request.user, action='session_revoke', target=str(session_key)[:18])
+    return Response({'success': True, 'message': 'Sesión revocada del servidor'})
+
+
+@api_view(['POST'])
+def admin_revoke_all_sessions_view(request):
+    """Cierra todas las sesiones activas de Django excepto la del administrador actual."""
+    if not is_admin_user(request.user):
+        return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
+
+    current_key = request.session.session_key
+    qs = Session.objects.all()
+    if current_key:
+        qs = qs.exclude(session_key=current_key)
+    count = qs.count()
+    qs.delete()
+    AdminEvent.objects.create(actor=request.user, action='session_revoke', target=f'Todas las sesiones ({count} cerradas)')
+    return Response({'success': True, 'revoked': count, 'message': f'Se cerraron {count} sesiones activas en el servidor'})
 
 
 @api_view(['GET', 'PUT'])
@@ -1057,17 +1243,27 @@ def admin_settings_view(request):
         return Response(app_settings.to_dict())
 
     data = request.data
-    for field in ['parallel_jobs', 'retention_hours', 'cache_seconds', 'max_job_size_mb', 'max_user_quota_mb', 'max_total_storage_mb']:
+    int_fields = [
+        'parallel_jobs', 'retention_hours', 'cache_seconds',
+        'max_job_size_mb', 'max_user_quota_mb', 'max_total_storage_mb',
+        'rate_limit_mbps', 'max_active_per_user',
+    ]
+    for field in int_fields:
         if field in data and isinstance(data[field], (int, float)):
-            setattr(app_settings, field, int(data[field]))
-    for field in ['queue_paused', 'guest_downloads', 'admin_unlimited_storage']:
+            setattr(app_settings, field, max(0, int(data[field])))
+
+    bool_fields = ['queue_paused', 'guest_downloads', 'admin_unlimited_storage', 'allow_registration']
+    for field in bool_fields:
         if field in data and isinstance(data[field], bool):
             setattr(app_settings, field, data[field])
+
+    if 'system_notice' in data and isinstance(data['system_notice'], str):
+        app_settings.system_notice = data['system_notice'].strip()[:280]
 
     app_settings.save()
     if 'cache_seconds' in data:
         metadata_cache.clear()
-    AdminEvent.objects.create(actor=request.user, action='settings_update', target=str(data))
+    AdminEvent.objects.create(actor=request.user, action='settings_update', target=str(data)[:200])
     return Response(app_settings.to_dict())
 
 
@@ -1201,3 +1397,135 @@ def admin_clear_cache_view(request):
     metadata_cache.clear()
     AdminEvent.objects.create(actor=request.user, action='cache_clear', target='Caché de búsqueda y metadatos')
     return Response({'success': True})
+
+
+@api_view(['GET', 'POST', 'DELETE'])
+def admin_cookies_view(request):
+    """
+    Gestiona el archivo cookies.txt de Netscape para yt-dlp,
+    evitando bloqueos Anti-Bot / 'Sign in to confirm you are not a bot' de YouTube.
+    """
+    if not is_admin_user(request.user):
+        return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
+
+    cookie_path = get_cookies_file_path()
+
+    if request.method == 'DELETE':
+        if cookie_path.is_file():
+            cookie_path.unlink(missing_ok=True)
+        metadata_cache.clear()
+        AdminEvent.objects.create(actor=request.user, action='cookies_delete', target='cookies.txt eliminado')
+        return Response({'success': True, 'active': False, 'message': 'Cookies de YouTube eliminadas del servidor'})
+
+    if request.method == 'POST':
+        content = (request.data.get('content') or '').strip()
+        if not content or len(content) < 20:
+            return Response({'error': 'El contenido de cookies.txt está vacío o es demasiado corto'}, status=status.HTTP_400_BAD_REQUEST)
+        if '# Netscape HTTP Cookie File' not in content and '\t' not in content:
+            content = "# Netscape HTTP Cookie File\n" + content
+        cookie_path.parent.mkdir(parents=True, exist_ok=True)
+        cookie_path.write_text(content + '\n', encoding='utf-8')
+        metadata_cache.clear()
+        lines_count = len([ln for ln in content.splitlines() if ln.strip() and not ln.strip().startswith('#')])
+        AdminEvent.objects.create(actor=request.user, action='cookies_update', target=f'{lines_count} entradas cargadas')
+        return Response({
+            'success': True,
+            'active': True,
+            'entries': lines_count,
+            'size_kb': round(cookie_path.stat().st_size / 1024, 2),
+            'updated_at': timezone.now().isoformat(),
+            'message': f'Cookies guardadas correctamente ({lines_count} entradas activas para yt-dlp)'
+        })
+
+    if cookie_path.is_file() and cookie_path.stat().st_size > 10:
+        raw = cookie_path.read_text(encoding='utf-8', errors='ignore')
+        entries = len([ln for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith('#')])
+        return Response({
+            'active': True,
+            'entries': entries,
+            'size_kb': round(cookie_path.stat().st_size / 1024, 2),
+            'updated_at': timezone.datetime.fromtimestamp(cookie_path.stat().st_mtime, tz=timezone.get_current_timezone()).isoformat(),
+        })
+    return Response({'active': False, 'entries': 0, 'size_kb': 0, 'updated_at': None})
+
+
+@api_view(['GET', 'POST'])
+def admin_system_info_view(request):
+    """
+    Muestra versiones del motor (yt-dlp, FFmpeg, Django, Python, OS)
+    y permite actualizar yt-dlp en caliente desde el panel de Admin.
+    """
+    if not is_admin_user(request.user):
+        return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
+
+    if request.method == 'POST':
+        action = request.data.get('action', 'update_ytdlp')
+        if action == 'update_ytdlp':
+            try:
+                proc = subprocess.run(
+                    [sys.executable, '-m', 'pip', 'install', '--upgrade', 'yt-dlp'],
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                output_tail = (proc.stdout or proc.stderr or '').strip().splitlines()[-1:]
+                detail = output_tail[0] if output_tail else 'Comando completado'
+                AdminEvent.objects.create(actor=request.user, action='ytdlp_update', target=detail[:180])
+                return Response({
+                    'success': proc.returncode == 0,
+                    'detail': detail,
+                    'message': f'Actualización de yt-dlp finalizada: {detail}'
+                })
+            except Exception as exc:
+                return Response({'error': f'No se pudo actualizar yt-dlp: {exc}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    ffmpeg_ver = 'No detectado'
+    try:
+        res = subprocess.run(['ffmpeg', '-version'], capture_output=True, text=True, timeout=4)
+        if res.returncode == 0 and res.stdout:
+            ffmpeg_ver = res.stdout.splitlines()[0].replace('ffmpeg version ', '').split(' Copyright')[0]
+    except Exception:
+        pass
+
+    cookie_path = get_cookies_file_path()
+    return Response({
+        'ytdlp_version': getattr(yt_dlp.version, '__version__', 'Desconocida'),
+        'django_version': django.get_version(),
+        'python_version': platform.python_version(),
+        'ffmpeg_version': ffmpeg_ver,
+        'os_platform': f"{platform.system()} {platform.release()}",
+        'session_engine': settings.SESSION_ENGINE.split('.')[-1],
+        'cookies_active': cookie_path.is_file() and cookie_path.stat().st_size > 10,
+    })
+
+
+@api_view(['GET'])
+def admin_export_csv_view(request, dataset):
+    """Exporta reportes de administración (downloads, users, audit) en formato CSV compatible con Excel."""
+    if not is_admin_user(request.user):
+        return Response({'error': 'Acceso denegado'}, status=status.HTTP_403_FORBIDDEN)
+
+    response = HttpResponse(content_type='text/csv; charset=utf-8')
+    response.write('\ufeff')  # UTF-8 BOM for Excel
+    writer = csv.writer(response)
+
+    if dataset == 'downloads':
+        response['Content-Disposition'] = 'attachment; filename="dynatube_descargas.csv"'
+        writer.writerow(['ID', 'Usuario', 'Titulo', 'Tipo', 'Formato', 'Tamano_Bytes', 'Video_ID', 'Fecha'])
+        for d in DownloadHistory.objects.select_related('user').order_by('-date')[:1000]:
+            writer.writerow([d.id, d.user.username if d.user else 'Invitado', d.title, d.type, d.format, d.file_size or 0, d.video_id or '', d.date.isoformat()])
+    elif dataset == 'users':
+        response['Content-Disposition'] = 'attachment; filename="dynatube_usuarios.csv"'
+        writer.writerow(['ID', 'Usuario', 'Email', 'Nombre', 'Activo', 'Es_Admin', 'Descargas', 'Fecha_Registro', 'Ultimo_Login'])
+        for u in User.objects.annotate(dl_count=Count('downloads')).order_by('id'):
+            writer.writerow([u.id, u.username, u.email, u.first_name, u.is_active, u.is_staff or u.is_superuser, u.dl_count, u.date_joined.isoformat(), u.last_login.isoformat() if u.last_login else ''])
+    elif dataset == 'audit':
+        response['Content-Disposition'] = 'attachment; filename="dynatube_auditoria.csv"'
+        writer.writerow(['ID', 'Fecha', 'Administrador', 'Accion', 'Detalle'])
+        for e in AdminEvent.objects.select_related('actor').order_by('-id')[:1000]:
+            writer.writerow([e.id, e.created_at.isoformat(), e.actor.username if e.actor else 'Sistema', e.action, e.target or ''])
+    else:
+        return Response({'error': 'Reporte no válido'}, status=status.HTTP_400_BAD_REQUEST)
+
+    AdminEvent.objects.create(actor=request.user, action='export_csv', target=dataset)
+    return response

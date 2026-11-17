@@ -2,7 +2,7 @@
 // SERVICE WORKER - DYNATUBE PRO
 // ==========================================
 
-const CACHE_VERSION = '2.5.0';
+const CACHE_VERSION = '2.6.0';
 const CACHE_NAME = 'dynatube-v' + CACHE_VERSION;
 
 // Assets estáticos a cachear

@@ -16,6 +16,10 @@ class AppSettings(models.Model):
     max_user_quota_mb = models.IntegerField(default=51200, help_text="Cuota total por usuario o invitado en MB (0 = sin límite)")
     max_total_storage_mb = models.IntegerField(default=102400, help_text="Límite global de almacenamiento en MB (0 = sin límite)")
     admin_unlimited_storage = models.BooleanField(default=True, help_text="Almacenamiento ilimitado para administradores")
+    rate_limit_mbps = models.IntegerField(default=0, help_text="Límite de velocidad por descarga en MB/s (0 = sin límite)")
+    allow_registration = models.BooleanField(default=True, help_text="Permitir registro público de nuevas cuentas")
+    max_active_per_user = models.IntegerField(default=10, help_text="Máximo de descargas activas por usuario")
+    system_notice = models.CharField(max_length=280, blank=True, default='', help_text="Aviso global visible para los usuarios")
 
     class Meta:
         verbose_name = "App Settings"
@@ -37,6 +41,10 @@ class AppSettings(models.Model):
             'max_user_quota_mb': self.max_user_quota_mb,
             'max_total_storage_mb': self.max_total_storage_mb,
             'admin_unlimited_storage': self.admin_unlimited_storage,
+            'rate_limit_mbps': self.rate_limit_mbps,
+            'allow_registration': self.allow_registration,
+            'max_active_per_user': self.max_active_per_user,
+            'system_notice': self.system_notice,
         }
 
     def __str__(self):

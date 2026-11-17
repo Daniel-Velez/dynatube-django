@@ -2,10 +2,12 @@ from django.urls import path
 from . import views
 
 urlpatterns = [
-    # Auth
+    # Auth & Public Config
+    path('config', views.public_config_view, name='public_config'),
     path('auth/register', views.auth_register, name='auth_register'),
     path('auth/login', views.auth_login, name='auth_login'),
     path('auth/me', views.auth_me, name='auth_me'),
+    path('auth/change-password', views.auth_change_password, name='auth_change_password'),
     path('auth/refresh', views.auth_refresh, name='auth_refresh'),
     path('auth/logout', views.auth_logout, name='auth_logout'),
 
@@ -38,9 +40,13 @@ urlpatterns = [
     path('admin/storage', views.admin_storage_view, name='admin_storage'),
     path('admin/storage/<str:folder_name>', views.admin_storage_view, name='admin_storage_delete'),
     path('admin/sessions', views.admin_sessions_view, name='admin_sessions'),
-    path('admin/sessions/<int:session_id>', views.admin_revoke_session_view, name='admin_revoke_session'),
+    path('admin/sessions/revoke-all', views.admin_revoke_all_sessions_view, name='admin_revoke_all_sessions'),
+    path('admin/sessions/<str:session_id>', views.admin_revoke_session_view, name='admin_revoke_session'),
     path('admin/settings', views.admin_settings_view, name='admin_settings'),
     path('admin/diagnostics', views.admin_diagnostics_view, name='admin_diagnostics'),
+    path('admin/cookies', views.admin_cookies_view, name='admin_cookies'),
+    path('admin/system-info', views.admin_system_info_view, name='admin_system_info'),
+    path('admin/export/<str:dataset>', views.admin_export_csv_view, name='admin_export_csv'),
     path('admin/jobs', views.admin_jobs_view, name='admin_jobs'),
     path('admin/jobs-bulk', views.admin_bulk_jobs_view, name='admin_bulk_jobs'),
     path('admin/jobs/<uuid:task_id>/<str:action>', views.admin_control_job_view, name='admin_control_job'),
