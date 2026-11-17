@@ -310,6 +310,31 @@ class AuditRegressionTests(TestCase):
         self.assertTrue(cache.get(store.cache_key))
         self.assertEqual(self.client.get('/api/auth/me').status_code, 200)
 
+    def test_metadata_cache_singleflight_deduplicates_concurrent_loads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        import time
+        from .services.media import DistributedMetadataCache
+        custom_cache = DistributedMetadataCache()
+        calls = 0
+        barrier = Barrier(5)
+
+        def expensive_load():
+            nonlocal calls
+            calls += 1
+            time.sleep(0.1)
+            return {'videos': ['ok']}
+
+        def worker(_):
+            barrier.wait(timeout=5)
+            return custom_cache.get(('search', 'concurrent-query', 20), expensive_load, 60)
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            results = list(pool.map(worker, range(5)))
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(results, [{'videos': ['ok']}] * 5)
+
     def test_migration_accounts_existing_files_even_with_stale_removed_flag(self):
         import importlib
         from types import SimpleNamespace

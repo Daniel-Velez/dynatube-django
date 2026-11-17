@@ -39,26 +39,125 @@ def youtube_url(value: str) -> str | None:
     return None
 
 
+class _InFlightEntry:
+    def __init__(self):
+        self.event = threading.Event()
+        self.value = None
+        self.error = None
+
+
 class DistributedMetadataCache:
-    """Uses Django's cache backend (Redis in production, LocMem in local)."""
+    """
+    Uses Django's cache backend (Redis in production, LocMem in local) with:
+    1. In-process single-flight deduplication (threading.Event) so concurrent threads
+       in the same worker share one yt-dlp call without polling.
+    2. Cross-process distributed lock (cache.add) so multiple Gunicorn workers or
+       replicas do not stampede YouTube for the same uncached query/URL.
+    3. Bounded concurrency semaphore so slow YouTube metadata requests can never
+       exhaust all HTTP threads used by auth, tasks, and admin endpoints.
+    """
+    def __init__(self):
+        self._local_lock = threading.Lock()
+        self._inflight: dict[str, _InFlightEntry] = {}
+        max_concurrent = int(getattr(settings, 'MAX_CONCURRENT_METADATA_EXTRACTIONS', 6))
+        self._semaphore = threading.BoundedSemaphore(max(1, max_concurrent))
+
+    def _read_cache(self, cache_key: str):
+        try:
+            return cache.get(cache_key)
+        except Exception:
+            return None
+
     def get(self, key, load, ttl):
-        version = cache.get('yt_meta_version', 1)
+        try:
+            version = cache.get('yt_meta_version', 1)
+        except Exception:
+            version = 1
         digest = hashlib.sha256(json.dumps(key, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
         cache_key = f"yt_meta:{version}:{digest}"
-        try:
-            cached_val = cache.get(cache_key)
+        lock_key = f"{cache_key}:lock"
+
+        cached_val = self._read_cache(cache_key)
+        if cached_val is not None:
+            return cached_val
+
+        # 1. Coordinate threads inside the same worker process
+        with self._local_lock:
+            entry = self._inflight.get(cache_key)
+            if entry is None:
+                entry = _InFlightEntry()
+                self._inflight[cache_key] = entry
+                is_leader = True
+            else:
+                is_leader = False
+
+        if not is_leader:
+            entry.event.wait(timeout=25)
+            if entry.error is not None:
+                raise entry.error
+            if entry.value is not None:
+                return entry.value
+            cached_val = self._read_cache(cache_key)
             if cached_val is not None:
                 return cached_val
-        except Exception:
-            pass
 
-        value = load()
-        if value is not None and ttl:
+        # 2. Coordinate across separate Gunicorn worker processes via Redis atomic add()
+        acquired_dist_lock = False
+        try:
             try:
-                cache.set(cache_key, value, timeout=ttl)
+                acquired_dist_lock = bool(cache.add(lock_key, 1, timeout=25))
             except Exception:
-                pass
-        return value
+                acquired_dist_lock = True
+
+            if not acquired_dist_lock:
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    time.sleep(0.15)
+                    cached_val = self._read_cache(cache_key)
+                    if cached_val is not None:
+                        entry.value = cached_val
+                        return cached_val
+                    try:
+                        if not cache.get(lock_key):
+                            break
+                    except Exception:
+                        break
+                cached_val = self._read_cache(cache_key)
+                if cached_val is not None:
+                    entry.value = cached_val
+                    return cached_val
+
+            # 3. Bound concurrent yt-dlp calls so API threads remain free for fast endpoints
+            if not self._semaphore.acquire(timeout=15):
+                raise RuntimeError('El servidor está procesando demasiadas búsquedas simultáneas. Intenta en unos segundos.')
+            try:
+                cached_val = self._read_cache(cache_key)
+                if cached_val is not None:
+                    entry.value = cached_val
+                    return cached_val
+                value = load()
+            finally:
+                self._semaphore.release()
+
+            if value is not None and ttl:
+                try:
+                    cache.set(cache_key, value, timeout=ttl)
+                except Exception:
+                    pass
+            entry.value = value
+            return value
+        except Exception as exc:
+            entry.error = exc
+            raise
+        finally:
+            if acquired_dist_lock:
+                try:
+                    cache.delete(lock_key)
+                except Exception:
+                    pass
+            with self._local_lock:
+                self._inflight.pop(cache_key, None)
+                entry.event.set()
 
     def clear(self):
         try:
